@@ -11,8 +11,7 @@ from pathlib import Path
 from collections import defaultdict
 from itertools import combinations
 from ._lib._analysis import DEFAULT_ANALYSIS, analysis_subdir, row_analysis
-
-
+from ._lib import _evidence_labels as EL
 
 # ============================================================
 # Helpers — unchanged from previous version (load LLM JSONs)
@@ -45,6 +44,237 @@ def load_DatabaseLLM_res(sub_root_path):
     res = pd.DataFrame(res, columns=['varId', 'Database_Reasoning', 'Database_Conclusion', 'Database_Zygosity'])
     return res
 
+def load_patient_hpo_terms(work_dir):
+    """
+    Each sample's input HPO terms as "HP:0000123|Term name; ..." strings.
+
+    Read from the JSON PhenotypeAgent already wrote, not from the ontology.
+    _parse_patient_hpo_terms resolved every ID to its name when it ran and
+    stored both, so the names are available here without loading hp.obo and
+    without this function taking a reference path it otherwise has no use for.
+
+    A sample whose only entry is the HP:0000001 placeholder supplied no
+    phenotype; it comes back empty rather than carrying a term nobody entered.
+
+    Returns {} when the file is absent, so a run that skipped PhenotypeAgent
+    still writes a manifest, with the column left blank.
+    """
+    term_path = Path(work_dir) / "Agents" / "Phenotype" / "HPO" / "Patients_HPO_Term.json"
+    if not term_path.exists():
+        print(f"  HPO terms not found at {term_path}; hpo_terms left blank")
+        return {}
+
+    with term_path.open("r", encoding="utf-8") as f:
+        raw = json.load(f)
+
+    # The third field is 1 for a term the patient actually has and 0 for the
+    # HP:0000001 stand-in, which is the writer's way of saying "none given".
+    return {
+        str(sample_id): "; ".join(
+            f"{hpo_id}|{name}" for hpo_id, name, flag in entries if flag
+        )
+        for sample_id, entries in raw.items()
+    }
+
+def _literature_scope(work_dir):
+    """
+    Which genes the Literature agent was ever going to look at.
+
+    It searches only genes with no HPO annotation - the candidate novel
+    disease genes - so a gene HPO already annotates was never searched, and
+    calling that "nothing found" states the opposite of the truth. Among the
+    genes it did search, the ones that produced abstracts are the only ones
+    where an empty answer means the evaluation failed.
+
+    Returns (annotated, with_abstracts). Either is None when its source is
+    missing, which keeps the labelling conservative rather than wrong.
+    """
+    root = Path(work_dir) / "Agents" / "Phenotype"
+
+    annotated = None
+    map_path = root / "HPO" / "HPO_MAP.json"
+    if map_path.exists():
+        with map_path.open("r", encoding="utf-8") as f:
+            annotated = set(json.load(f).keys())
+
+    with_abstracts = None
+    abstract_dir = root / "GeneAbstract"
+    if abstract_dir.is_dir():
+        with_abstracts = {p.stem for p in abstract_dir.glob("*.json")}
+
+    return annotated, with_abstracts
+
+def _has_rna_path(row):
+    """Whether this samplesheet row supplied an RNA file."""
+    value = getattr(row, "rna_path", None)
+    if value is None or (isinstance(value, float) and pd.isna(value)):
+        return False
+    return bool(str(value).strip())
+
+
+def _clinvar_varids(row):
+    """
+    The variants DatabaseAgent actually evaluated, or None.
+
+    DatabaseAgent inner-joins the candidates against the ClinVar table before
+    it runs, so a variant absent from ClinVar never reaches it and leaves no
+    file. That is an ordinary outcome, not a failure, and this list is what
+    separates the two.
+    """
+    path = getattr(row, "clinvar_filtered_path", None)
+    if path is None or (isinstance(path, float) and pd.isna(path)):
+        return None
+    path = Path(path)
+    if not path.exists():
+        return None
+    try:
+        return set(pd.read_feather(path, columns=["varId"])["varId"])
+    except Exception:
+        return None
+
+def _fill_missing_labels(data, sample_has_rna, clinvar_varids,
+                         lit_annotated=None, lit_with_abstracts=None):
+    """
+    Name every blank the agents left, before the blanks become empty strings.
+
+    Runs while a missing answer is still NaN - the only point at which it can
+    be told apart from an answer the model actually gave. After the fillna
+    below, "the agent had nothing to work from", "the agent chose not to ask"
+    and "the call failed" are the same empty cell, and they mean opposite
+    things to whoever reads the report.
+
+    Every label written here is inert downstream; see _lib/_evidence_labels.
+
+    Args:
+        sample_has_rna: whether this sample supplied an RNA file at all. Taken
+            from the samplesheet, not from the data: a sample can supply a BAM
+            and still have no FRASER or OUTRIDER results, and that is a third
+            state worth keeping apart from both.
+        clinvar_varids: the variants DatabaseAgent actually saw, or None when
+            that list is unavailable.
+    """
+    def put(mask, prefix, conclusion, reason, event=None):
+        if mask is None or not mask.any():
+            return
+        if f"{prefix}_Conclusion" in data.columns:
+            data.loc[mask, f"{prefix}_Conclusion"] = conclusion
+        if f"{prefix}_Reasoning" in data.columns:
+            data.loc[mask, f"{prefix}_Reasoning"] = reason
+        if event is not None and f"{prefix}_Event" in data.columns:
+            data.loc[mask, f"{prefix}_Event"] = event
+
+    # ---- Database -------------------------------------------------------
+    if "Database_Conclusion" in data.columns:
+        gap = data["Database_Conclusion"].isna()
+        if clinvar_varids is None:
+            # Without the filtered list the two cases cannot be separated.
+            # Absence from ClinVar is overwhelmingly the common one, so
+            # calling everything a failure would cry wolf on every report.
+            absent, lost = gap, None
+        else:
+            absent = gap & ~data["varId"].isin(clinvar_varids)
+            lost = gap & ~absent
+        put(absent, "Database", EL.NO_CLINVAR, EL.clinvar_reason())
+        put(lost, "Database", EL.FAILED, EL.database_failed_reason())
+        if "Database_Zygosity" in data.columns:
+            data.loc[gap, "Database_Zygosity"] = "no information"
+
+    # ---- InSilico -------------------------------------------------------
+    if "Insilico_Conclusion" in data.columns:
+        gap = data["Insilico_Conclusion"].isna()
+        if "rank_InSilico" in data.columns:
+            rank = pd.to_numeric(data["rank_InSilico"], errors="coerce")
+        else:
+            rank = pd.Series(np.nan, index=data.index)
+        # An unranked variant was not reviewed either, and saying so is
+        # closer to the truth than reporting it as a failure.
+        truncated = gap & ((rank > EL.INSILICO_RANK_MAX) | rank.isna())
+        if truncated.any():
+            data.loc[truncated, "Insilico_Conclusion"] = EL.NOT_EVALUATED
+            data.loc[truncated, "Insilico_Reasoning"] = \
+                rank[truncated].map(EL.insilico_reason)
+        put(gap & ~truncated, "Insilico", EL.FAILED, EL.failed_reason("InSilico"))
+
+    # ---- Phenotype agents -----------------------------------------------
+    # HPO runs on every gene with no threshold and no data prerequisite, so a
+    # blank there can only be a failure. OMIM and Literature both have a
+    # legitimate empty case, which from here is indistinguishable from one.
+    put(data["HPO_Conclusion"].isna() if "HPO_Conclusion" in data.columns else None,
+        "HPO", EL.FAILED, EL.failed_reason("HPO"))
+    put(data["OMIM_Conclusion"].isna() if "OMIM_Conclusion" in data.columns else None,
+        "OMIM", EL.NO_INFORMATION,
+        EL.no_information_reason("OMIM", "OMIM clinical-features entry"))
+    if "Literature_Conclusion" in data.columns:
+        gap = data["Literature_Conclusion"].isna()
+        genes = data["geneSymbol"]
+
+        # Already annotated in HPO, so outside the agent's remit entirely.
+        skipped = (gap & genes.isin(lit_annotated)) if lit_annotated is not None \
+                  else pd.Series(False, index=data.index)
+        put(skipped, "Literature", EL.NOT_SEARCHED, EL.not_searched_reason())
+
+        rest = gap & ~skipped
+        if lit_with_abstracts is None:
+            put(rest, "Literature", EL.NO_INFORMATION,
+                EL.no_information_reason("Literature", "rare-disease literature"))
+        else:
+            # Abstracts on disk mean the search succeeded, so a missing answer
+            # is the model's, not PubMed's.
+            fetched = rest & genes.isin(lit_with_abstracts)
+            put(rest & ~fetched, "Literature", EL.NO_INFORMATION,
+                EL.no_information_reason("Literature", "rare-disease literature"))
+            put(fetched, "Literature", EL.FAILED, EL.failed_reason("Literature"))
+
+    # ---- RNA, four states per level -------------------------------------
+    flags = EL.rna_flags(data)
+    levels = (
+        ("gene", "RNA_GeneLevel", EL.RNA_GENE_COLS,
+         flags["Is_outlier"] | flags["Is_Splicing_gene"],
+         EL.rna_gene_reason, ["Outrider_zScore", "Fraser_GenePvalue"]),
+        ("variant", "RNA_VarLevel", EL.RNA_VARIANT_COLS,
+         flags["Is_Splicing_variant"] | flags["Is_ASE"],
+         EL.rna_variant_reason,
+         ["Fraser_pvaluesBetaBinomial_jaccard", "ASE_PVAL"]),
+    )
+    for level, prefix, needed, significant, reason_fn, value_cols in levels:
+        if f"{prefix}_Conclusion" not in data.columns:
+            continue
+        gap = data[f"{prefix}_Conclusion"].isna()
+        if not gap.any():
+            continue
+
+        if not sample_has_rna:
+            put(gap, prefix, EL.NOT_PROVIDED, EL.rna_absent_reason(level),
+                event=EL.NOT_PROVIDED)
+            continue
+
+        # Judged per level, not per sample: ASE runs on one sample while
+        # FRASER and OUTRIDER need a cohort, so a case with a BAM but no
+        # usable background has allelic data and nothing else.
+        measured = data[[c for c in needed if c in data.columns]].notna().any().any()
+        if not measured:
+            put(gap, prefix, EL.NO_RESULTS, EL.rna_no_results_reason(level),
+                event=EL.NO_RESULTS)
+            continue
+
+        below = gap & ~significant
+        if below.any():
+            data.loc[below, f"{prefix}_Conclusion"] = EL.NOT_EVALUATED
+            if f"{prefix}_Event" in data.columns:
+                data.loc[below, f"{prefix}_Event"] = EL.NOT_EVALUATED
+            a, b = (data.loc[below, c] if c in data.columns
+                    else pd.Series(np.nan, index=data.index[below])
+                    for c in value_cols)
+            data.loc[below, f"{prefix}_Reasoning"] = [
+                reason_fn(x, y) for x, y in zip(a, b)]
+
+        # Passed the threshold and still has no answer: the model call failed,
+        # or the agent dropped it. Kept separate from "below threshold" on
+        # purpose - reporting it as clean would hide the gap.
+        put(gap & significant, prefix, EL.FAILED,
+            EL.failed_reason(f"RNA {level}-level"), event=EL.FAILED)
+
+    return data
 
 def load_RNALLM_res(sub_root_path, model_type, candidate_type):
     res = []
@@ -637,9 +867,10 @@ def _prompt_paths(prompt_dir, keys):
 # Per-sample review worker
 # ============================================================
 
-def _review_one_sample(sample_id, candidates_path, work_dir, fa, database_res,
-                       database_prompt_dir, output_dir, analysis_name=DEFAULT_ANALYSIS,
-                       overwrite=False):
+def _review_one_sample(sample_id, candidates_path, work_dir, fa,
+                       database_res, database_prompt_dir, output_dir,
+                       analysis_name, sample_has_rna=False,
+                       clinvar_varids=None, overwrite=False):
     """
     Review one sample's variants: load all agent outputs, classify Tier,
     detect compound het, run pairwise comparison, write final CSV.
@@ -750,6 +981,12 @@ def _review_one_sample(sample_id, candidates_path, work_dir, fa, database_res,
     data = data.merge(Insilico_res, on='varId', how='left')
     data = data.merge(RNA_gene_res, on='geneSymbol', how='left')
     data = data.merge(RNA_var_res, on=['varId', 'geneSymbol'], how='left')
+
+    # Before the fillna below, while a missing answer is still NaN. After it,
+    # every cause of a blank looks the same.
+    lit_annotated, lit_with_abstracts = _literature_scope(work_dir)
+    data = _fill_missing_labels(data, sample_has_rna, clinvar_varids,
+                                lit_annotated, lit_with_abstracts)
 
     #Fill NA if RNA is not provided:
     string_default_cols = [
@@ -1006,6 +1243,8 @@ def Review(samplesheet, work_dir, fasta_references, output_path, overwrite=False
                 database_prompt_dir=database_prompt_dir,
                 output_dir=output_path,
                 analysis_name=row_analysis(row),
+                sample_has_rna=_has_rna_path(row),
+                clinvar_varids=_clinvar_varids(row),
                 overwrite=overwrite,
             )
             ok += 1
@@ -1022,10 +1261,10 @@ def Review(samplesheet, work_dir, fasta_references, output_path, overwrite=False
         str(analysis_subdir(output_path, row_analysis(row)) / f"{row.sampleID}.csv")
         for row in samplesheet.itertuples(index=False)]
 
-    # to_numpy on the two Series, and a plain list for the third: the
-    # samplesheet's index survives upstream copies and filters, so mixing an
-    # indexed Series with a positional list here would align them by label and
-    # quietly blank out every row whose index is not 0..n-1.
+    # The viewer shows the patient's phenotype next to their variants, so the
+    # terms travel with the manifest instead of being resolved again there.
+    hpo_terms = load_patient_hpo_terms(work_dir)
+
     manifest = pd.DataFrame({
         "patient_id": samplesheet["sampleID"].astype(str).to_numpy(),
         # Blank rather than the default name: a user who never split their
@@ -1036,6 +1275,9 @@ def Review(samplesheet, work_dir, fasta_references, output_path, overwrite=False
             "" if row_analysis(row) == DEFAULT_ANALYSIS else row_analysis(row)
             for row in samplesheet.itertuples(index=False)],
         "output_path": samplesheet["integration_report_path"].astype(str).to_numpy(),
+        "hpo_terms": [
+            hpo_terms.get(str(row.sampleID), "")
+            for row in samplesheet.itertuples(index=False)],
     })
     manifest = manifest.loc[
         manifest["output_path"].map(lambda p: Path(p).is_file())

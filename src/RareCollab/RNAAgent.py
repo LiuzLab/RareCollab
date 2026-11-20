@@ -19,17 +19,20 @@ import requests
 import numpy as np
 import pandas as pd
 from tqdm import tqdm
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from ._lib._analysis import analysis_subdir, row_analysis
-from pathlib import Path
+from ._lib import _evidence_labels as _labels
+
 
 # ---------------------------------------------------------------------------
 # Prompts
 # ---------------------------------------------------------------------------
 
-def build_prompt_RNA_agent_gene(gene: str, fraser_pvalue_gene: float, outrider_items: dict, gene_constraints: dict, inheritance_flags: dict, clingen_dosage: list) -> str:
+def build_prompt_RNA_agent_gene(gene: str, fraser_pvalue_gene: float, outrider_items: dict | None, gene_constraints: dict, inheritance_flags: dict, clingen_dosage: list) -> str:
     od_lines = []
-    od_lines.append(f"""- OUTRIDER # RawCounts: {outrider_items['RawCounts']} | RawCount_ZScore: {outrider_items['RawCount_ZScore']} | OUTRIDER_ZScore: {outrider_items['OUTRIDER_ZScore']} | OUTRIDER_pValue: {outrider_items['OUTRIDER_pValue']}""")
+    if outrider_items is not None:
+        od_lines.append(f"""- OUTRIDER # RawCounts: {outrider_items['RawCounts']} | RawCount_ZScore: {outrider_items['RawCount_ZScore']} | OUTRIDER_ZScore: {outrider_items['OUTRIDER_ZScore']} | OUTRIDER_pValue: {outrider_items['OUTRIDER_pValue']}""")
 
     pli = float(f"{gene_constraints['gnomadGenePLI']:.4g}")
     oe_lof = float(f"{gene_constraints['gnomadGeneOELof']:.4g}")
@@ -805,10 +808,7 @@ def _build_tasks(samplesheet, output_root, clingen, clinvar_regions, overwrite):
             continue
 
         candidates = pd.read_feather(cand_path)
-        candidates["Is_Splicing_variant"] = candidates["Fraser_pvaluesBetaBinomial_jaccard"] <= 0.1
-        candidates["Is_Splicing_gene"] = candidates["Fraser_GenePvalue"] <= 0.1
-        candidates["Is_outlier"] = candidates["Outrider_zScore"].abs() >= 1.5
-        candidates["Is_ASE"] = candidates["ASE_PVAL"] <= 0.1
+        candidates = candidates.join(_labels.rna_flags(candidates))
         candidates = candidates[
             candidates["Is_Splicing_variant"] | candidates["Is_Splicing_gene"]
             | candidates["Is_outlier"] | candidates["Is_ASE"]
@@ -845,23 +845,21 @@ def _build_tasks(samplesheet, output_root, clingen, clinvar_regions, overwrite):
                 if have_answer and prompt_path.exists():
                     n_reused += 1
                 else:
-                    outrider = _outrider_items(sig_gene)
-                    if outrider is not None:
-                        prompt = build_prompt_RNA_agent_gene(
-                            gene=str(gene),
-                            fraser_pvalue_gene=_fmt(sig_gene["Fraser_GenePvalue"].iloc[0]),
-                            outrider_items=outrider,
-                            gene_constraints=constraints,
-                            inheritance_flags=inheritance,
-                            clingen_dosage=clingen_text)
-                        _write_prompt(prompt_path, prompt)
-                        if have_answer:
-                            n_reused += 1
-                        else:
-                            tasks.append({
-                                "label": f"{sample_id}/{gene} (gene)",
-                                "output_path": out_path,
-                                "prompt": prompt})
+                    prompt = build_prompt_RNA_agent_gene(
+                        gene=str(gene),
+                        fraser_pvalue_gene=_fmt(sig_gene["Fraser_GenePvalue"].iloc[0]),
+                        outrider_items=_outrider_items(sig_gene),
+                        gene_constraints=constraints,
+                        inheritance_flags=inheritance,
+                        clingen_dosage=clingen_text)
+                    _write_prompt(prompt_path, prompt)
+                    if have_answer:
+                        n_reused += 1
+                    else:
+                        tasks.append({
+                            "label": f"{sample_id}/{gene} (gene)",
+                            "output_path": out_path,
+                            "prompt": prompt})
 
             sig_var = gene_rows[gene_rows["Is_Splicing_variant"] | gene_rows["Is_ASE"]]
             if sig_var.empty:

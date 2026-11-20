@@ -83,9 +83,16 @@ fasta_references = RareCollab.Setup.BuildReferenceIndex(ref_dir=ref_dir, ref_ver
 
 # Pull and prepare the Singularity images for the required tools
 singularity_images = RareCollab.Setup.PrepareSingularityImages(ref_dir=ref_dir)
+
+# Skip the Ollama image if you will point the agents at an LLM server
+# someone else is hosting:
+# singularity_images = RareCollab.Setup.PrepareSingularityImages(
+#     ref_dir=ref_dir, include_ollama=False)
 ```
 
 Each call returns a handle (`references`, `fasta_references`, `singularity_images`) that later steps will use, so run all three before continuing.
+
+`PrepareSingularityImages` pulls two images into `<ref_dir>/singularity_cache`: VEP, and Ollama for the LLM server. The first run downloads several gigabytes and converts them to `.sif`, which takes a few minutes; later runs reuse the files. Doing it here means a GPU job never has to reach Docker Hub itself — on many clusters the compute nodes cannot.
 
 ### 1.4 Load the samplesheet
 
@@ -476,6 +483,14 @@ The agents talk to an **Ollama** server over HTTP. Start one by whichever route
 fits your machine, then capture its connection details into `llm_config` — the
 rest of the pipeline only ever sees `llm_config`.
 
+Both launchers find their own dependencies. A notebook kernel inherits the
+environment that started it, which on a cluster is routinely shorter than what
+a terminal shows: `sbatch`, `SLURM_CONF` and `singularity` normally arrive
+through `/etc/profile.d` or a module, and neither runs for a non-login shell.
+RareCollab asks a login shell for them rather than asking you to export
+anything, and when it still cannot find one it says which launch route is
+available on that machine instead.
+
 <details>
 <summary>Option A — on a SLURM cluster</summary>
 
@@ -534,8 +549,44 @@ server = RareCollab.Setup.LaunchLocalLLMServer(
 )
 ```
 
+That form needs an `ollama` binary on the machine. On a cluster node you
+usually cannot install one, but you can run the same image SLURM would:
+
+```python
+server = RareCollab.Setup.LaunchLocalLLMServer(
+    model_name="gpt-oss:20b",
+    port=12321,
+    num_parallel=2,
+    log_dir=work_dir,
+    container=singularity_images.ollama,
+)
+```
+
+Take this route when you are sitting on a GPU node that has Singularity but no
+SLURM client and no `ollama` — the usual shape of an interactive allocation,
+and the case where neither of the other options works. Passing
+`singularity_images.ollama` uses the `.sif` pulled during setup; passing
+`RareCollab.Setup.OLLAMA_CONTAINER` instead fetches the image from Docker Hub
+on first use, which the node may not be able to reach.
+
 A server already listening on the port is reused rather than replaced. The
 server is started detached, so it survives a kernel restart.
+
+<details>
+<summary>Parameters</summary>
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `model_name` | *str* | The model to serve. Pulled if the server does not already hold it. |
+| `port` | *int* | The port to serve on. `11434` is Ollama's own default. |
+| `num_parallel` | *int* | Requests served at once. Match the agents' `num_parallel`. More than the GPU's memory allows makes Ollama queue rather than fail, which presents as slowness with nothing in the log. |
+| `log_dir` | *str* | Where `ollama-server.log` goes. The working directory if empty. |
+| `timeout_seconds` | *int* | Covers startup and the model pull together; a first pull of a 20B model is several minutes on a fast link. |
+| `host` | *str* | `127.0.0.1` keeps the server off the network. Use `0.0.0.0` only to reach it from another machine, and only on a trusted one — Ollama has no authentication. |
+| `container` | *str or Path* | Run Ollama from this image rather than from a binary on `PATH`: `singularity_images.ollama`, or `Setup.OLLAMA_CONTAINER` for the `docker://` URI. `None` uses the host's own `ollama`. |
+| `container_exec` | *str* | Path to `singularity` or `apptainer`. Found automatically; pass it only when it sits somewhere a login shell does not reveal. |
+
+</details>
 
 </details>
 
@@ -556,6 +607,31 @@ server = {
     "num_parallel": 2,
 }
 ```
+
+</details>
+
+<details>
+<summary>Reconnecting after a kernel restart</summary>
+
+Restarting the notebook loses the `server` variable while the job itself keeps
+serving. Rebuild the handle by hand rather than relaunching — the node name is
+in the launch output, and `squeue -j <job id> -h -o %N` gives it back:
+
+```python
+RareCollab.Setup.CheckLLMServer("http://<node>:12321", "gpt-oss:20b")
+
+server = {
+    "model_name": "gpt-oss:20b",
+    "ollama_url": "http://<node>:12321",
+    "num_parallel": 2,
+    "job_id": "<SLURM job id>",
+}
+```
+
+`num_parallel` cannot be read back from a running server — use the value it was
+launched with. A larger number here does not make the server faster; it makes
+the agents queue, which looks like slowness with a clean log. Keeping `job_id`
+means `StopLLMServer(server)` still works.
 
 </details>
 
@@ -585,28 +661,6 @@ llm_config = RareCollab.Setup.LLMConfig(
 The agents call Ollama's native `/api/generate` endpoint, so the server has to
 be Ollama. An OpenAI-compatible endpoint — vLLM, a hosted API — will not work
 without changes to the agent code.
-
-</details>
-
-<details>
-<summary>Reconnecting after a kernel restart</summary>
-
-Restarting the notebook loses the `server` variable while the job itself keeps
-serving. Rebuild the handle from the SLURM job ID instead of relaunching:
-
-```python
-server = RareCollab.Setup.ReconnectLLMServer(
-    job_id=<SLURM job id>,
-    port=12321,
-    model_name="gpt-oss:20b",
-    num_parallel=2,
-)
-```
-
-The node is read back from `squeue`, so a requeued job is still found.
-`num_parallel` cannot be read back from a running server — pass the value it
-was launched with. A larger number here does not make the server faster; it
-makes the agents queue, which looks like slowness with a clean log.
 
 </details>
 
@@ -847,7 +901,29 @@ All `ref_*` / `alt_*` columns are RNA-derived; 0 when the RNA module was not run
 
 #### LLM Agent Judgments
 
-These columns hold conclusions from the LLM agents. An **empty** value means the candidate did not meet the prerequisites for that judgment (e.g. missing database info). When populated, conclusions may be one of: supporting, opposing, neutral, relevant, not relevant, insufficient information, etc.
+These columns hold the agents' conclusions. Where an agent produced no judgment, the cell names the reason instead, and the matching
+`_Reasoning` column spells it out.
+
+Each agent has its own vocabulary:
+
+| Agent | Conclusion values |
+|---|---|
+| Database | `Against` · `Neutral` · `Supporting` · `Convincing` |
+| In-silico | `Weak` · `Moderate` · `Strong` |
+| HPO / OMIM / Literature | `Not Fit` · `Partial Fit` · `Good Fit` · `Stand-Alone Strong Evidence` |
+| RNA (gene and variant level) | `No RNA Evidence` · `Weak RNA Evidence` · `Strong RNA Evidence` |
+
+In place of a judgment, a cell may instead carry one of:
+
+| Value | Meaning |
+|---|---|
+| `No ClinVar Record` | The variant is absent from ClinVar, so there was no submitter evidence to assess. Common for rare variants, and not evidence against pathogenicity. |
+| `Not Evaluated` | The data was there, but below the threshold for asking the model. In-silico reviews the top 100 variants per sample by MoE rank; the RNA agent requires a splicing or expression signal. A coverage limit, not a finding. |
+| `Not Searched` | Outside that agent's remit by design. The Literature agent searches only genes with no HPO phenotype annotation — the candidate novel disease genes — so an annotated gene is never searched. |
+| `No Information` | The source was consulted and held nothing for this gene. |
+| `Not Provided` | The sample supplied no RNA, so no RNA assessment was possible. |
+| `No RNA Results` | RNA was supplied, but this stage produced no results for it — FRASER and OUTRIDER need a background cohort, while ASE does not, so one level can have data when the other does not. |
+| `Evaluation Failed` | The entry should have been evaluated and was not. Worth looking into: the model call failed, or the reference ClinVar table lists a VariationID that ClinVar has since withdrawn. Not a negative finding. |
 
 | Column | Description |
 |---|---|

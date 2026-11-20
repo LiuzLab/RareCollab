@@ -13,7 +13,7 @@ from pathlib import Path
 @dataclass(frozen=True)
 class SingularityImages:
     vep: Path
-
+    ollama: Path | None = None
 
 @dataclass(frozen=True)
 class PhrankReferences:

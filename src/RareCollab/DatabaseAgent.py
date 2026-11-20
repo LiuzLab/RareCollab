@@ -4,7 +4,9 @@
 import os
 import time
 import json
+import uuid
 import pickle
+import hashlib
 import requests
 import pandas as pd
 import xml.etree.ElementTree as ET
@@ -12,6 +14,39 @@ from pathlib import Path
 from tqdm import tqdm
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from ._lib._analysis import analysis_subdir, row_analysis
+
+# Headroom for the ".{name}.{token}.tmp" name a record is staged under, which
+# is the wider of the two and the one the filesystem has to accept first.
+MAX_NAME_BYTES = 255 - 16
+
+
+def submission_path(store_dir, varId):
+    """
+    Where one variant's submission record lives.
+
+    Two rules, and the writer and the reader have to apply both identically, so
+    this is the only place either one is written down. The bulk store is built
+    with this same function; a store built under one recipe and read under
+    another looks exactly like an empty store, and DatabaseAgent's response to
+    a missing record is to skip the variant without complaint.
+
+    Bucketed by chromosome - the varId's first field - because a single
+    directory of four million entries can still be opened by name but cannot be
+    listed, copied or transferred in any reasonable time.
+
+    A varId carries the full REF and ALT alleles, and ClinVar holds indels
+    whose reference allele runs to thousands of bases, so the obvious name
+    exceeds what a filesystem will accept. Names past the limit keep their
+    first 200 characters and gain a digest of the whole varId: unique,
+    reproducible on any machine in any year, and still recognisable. hashlib,
+    never the builtin hash(), whose value changes from one process to the next.
+    """
+    bucket = str(varId).split("_", 1)[0]
+    name = f"{varId}.pkl"
+    if len(name.encode()) > MAX_NAME_BYTES:
+        digest = hashlib.sha1(str(varId).encode()).hexdigest()[:16]
+        name = f"{str(varId)[:200]}__{digest}.pkl"
+    return Path(store_dir) / bucket / name
 
 def Call_NCBI_API(url, params, max_try = 3, timeout = 60):
     for attempt in range(max_try + 1):
@@ -134,9 +169,10 @@ def ShowPrompt():
 def database_process_one(varId, vid, clinvar_submissions_dir, params,
                          url, max_try, overwrite=False):
     """Fetch ClinVar submission XML for one variant. Atomic write."""
-    output_path = clinvar_submissions_dir / f"{varId}.pkl"
+    output_path = submission_path(clinvar_submissions_dir, varId)
     if output_path.exists() and not overwrite:
         return 1
+    output_path.parent.mkdir(parents=True, exist_ok=True)
     
     params = dict(params)  # don't mutate caller's dict
     params['id'] = str(vid)
@@ -152,7 +188,7 @@ def database_process_one(varId, vid, clinvar_submissions_dir, params,
     # fetching at once, and a fixed name lets one truncate another's partial
     # write, leaving a corrupt pickle that os.replace then publishes as good -
     # and that bad record is what every later run would read.
-    tmp = clinvar_submissions_dir / f".{varId}.{os.getpid()}.pkl.tmp"
+    tmp = output_path.parent / f".{output_path.name}.{uuid.uuid4().hex[:8]}.tmp"
     try:
         with open(tmp, "wb") as f:
             pickle.dump(blocks, f, protocol=pickle.HIGHEST_PROTOCOL)
@@ -177,7 +213,7 @@ def call_ollama_one(model_name, ollama_url, temperature,
     if have_answer and prompt_path.exists():
         return 1
 
-    pkl_path = clinvar_submissions_dir / f"{varId}.pkl"
+    pkl_path = submission_path(clinvar_submissions_dir, varId)
     if not pkl_path.exists():
         # Upstream NCBI fetch missed this variant; skip
         return 0
@@ -318,9 +354,16 @@ def RunAgent(samplesheet, work_dir, references, llm_config,
                 f"  Newly fetched records are written back to it, so a "
                 f"read-only store would fail partway through."
             )
-        n_held = sum(1 for _ in clinvar_submissions_dir.glob("*.pkl"))
+        # Counting the records would mean walking four million files on every
+        # run, to print one number. The bucket count costs twenty-four entries
+        # and answers the question that actually matters at startup: whether
+        # this path is a store at all, or a typo.
+        buckets = [d for d in clinvar_submissions_dir.iterdir() if d.is_dir()]
         print(f"Local ClinVar store: {clinvar_submissions_dir} "
-              f"({n_held:,} record(s) already held)")
+              f"({len(buckets)} chromosome bucket(s))")
+        if not buckets:
+            print("  WARNING: no chromosome buckets found - every record will "
+                  "be fetched from NCBI and stored here")
     
     # NCBI request params
     url = 'https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi'

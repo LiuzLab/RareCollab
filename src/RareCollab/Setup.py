@@ -61,7 +61,7 @@ def RecommendWorkerConfig(samplesheet):
         "database_clinvar_filter_workers": database_clinvar_filter_workers,
     }
 
-def PrepareSingularityImages(ref_dir):
+def PrepareSingularityImages(ref_dir, include_ollama=True):
     """
     Pull/build Singularity images. The cache directory is persistent across
     batches; place it next to the reference bundle (e.g. ref_dir/singularity_cache).
@@ -70,7 +70,7 @@ def PrepareSingularityImages(ref_dir):
         print("\nSingularity image preparation stopped because required tools are missing.")
         return
 
-    singularity_bin = shutil.which("singularity")
+    singularity_bin = _container_exec()
     if singularity_bin:
         # singularity layout: <prefix>/bin/singularity  ->  <prefix>/var/singularity/mnt/session
         sing_prefix = Path(singularity_bin).resolve().parent.parent
@@ -86,6 +86,8 @@ def PrepareSingularityImages(ref_dir):
     images = {
         "vep": ("docker://ensemblorg/ensembl-vep:release_104.3", "vep.sif"),
     }
+    if include_ollama:
+        images["ollama"] = (OLLAMA_CONTAINER, "ollama.sif")
 
     results = {}
 
@@ -106,7 +108,7 @@ def PrepareSingularityImages(ref_dir):
 
         try:
             subprocess.run(
-                ["singularity", "pull", "--name", tmp_name, docker_uri],
+                [singularity_bin, "pull", "--name", tmp_name, docker_uri],
                 check=True,
                 cwd=str(cache_dir),
             )
@@ -129,7 +131,7 @@ def PrepareSingularityImages(ref_dir):
         results[name] = sif_path
 
     print("\nAll Singularity images are ready.")
-    return SingularityImages(vep=results["vep"])
+    return SingularityImages(vep=results["vep"], ollama=results.get("ollama"))
     
 def _validate_reference_inputs(references):
     required_paths = [
@@ -932,6 +934,78 @@ def CheckLLMServer(ollama_url, model_name=None, timeout=5):
           + f"; {len(models)} model(s) available")
     return models
 
+OLLAMA_CONTAINER = "docker://ollama/ollama:0.18.0"
+
+_LOGIN_ENV_CACHE = {}
+
+
+def _login_env(*modules):
+    """
+    What a login shell adds to this environment, after loading `modules`.
+
+    A notebook kernel inherits whatever started it, which on a cluster is
+    routinely shorter than what the user sees in a terminal: PATH entries,
+    SLURM_CONF and LD_LIBRARY_PATH all arrive through /etc/profile.d or a
+    module, and neither runs for a non-login shell.
+
+    Resolving a binary is not enough by itself. SLURM's client needs
+    SLURM_CONF to know which controller to ask; without it sbatch runs, finds
+    no configuration, falls back to a DNS SRV lookup and dies on "Unknown
+    host" - a message naming nothing the user could act on.
+
+    Only the variables that differ come back, so a caller merges what the
+    login shell adds instead of replacing what the kernel already has. PATH
+    and LD_LIBRARY_PATH are appended rather than substituted: the kernel's own
+    entries, the active conda environment above all, have to keep winning.
+
+    Empty when the probe fails, which leaves every caller where it was.
+    """
+    key = tuple(modules)
+    if key in _LOGIN_ENV_CACHE:
+        return _LOGIN_ENV_CACHE[key]
+
+    loads = "".join(f"module load {m} 2>/dev/null; " for m in modules)
+    try:
+        # env -0, not env: a value may legitimately contain a newline.
+        probe = subprocess.run(["bash", "-lc", f"{loads}env -0"],
+                               text=True, capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        probe = None
+
+    changed = {}
+    if probe is not None and probe.returncode == 0:
+        for entry in probe.stdout.split("\0"):
+            name, sep, value = entry.partition("=")
+            if sep and os.environ.get(name) != value:
+                changed[name] = value
+        for name in ("PATH", "LD_LIBRARY_PATH"):
+            if name in changed and os.environ.get(name):
+                changed[name] = os.environ[name] + ":" + changed[name]
+
+    _LOGIN_ENV_CACHE[key] = changed
+    return changed
+
+
+def _container_exec(container_exec=None):
+    """
+    The singularity or apptainer binary used to run OLLAMA_CONTAINER.
+
+    Falls back to a login shell when the kernel cannot see one, since
+    `module load singularity` is a shell function the kernel never ran.
+    """
+    if container_exec:
+        return container_exec
+    search = _login_env("singularity").get("PATH", os.environ.get("PATH", ""))
+    for name in ("singularity", "apptainer"):
+        found = shutil.which(name, path=search)
+        if found:
+            return found
+    raise RuntimeError(
+        "No singularity or apptainer, in this environment or in a login "
+        "shell. Pass container_exec='/path/to/singularity'; "
+        "`which singularity` in a terminal gives the path.")
+
+
 def LaunchLLMServer(
     partition="", nodelist=None, port=12321, num_parallel=2,
     model_name="gpt-oss:20b", job_name="ollama_server", log_dir="",
@@ -956,6 +1030,27 @@ def LaunchLLMServer(
     dict
         model_name, ollama_url, num_parallel, job_id, and node.
     """
+
+    # SLURM's client and Singularity both arrive through the module system on
+    # a typical cluster, and a notebook kernel has run neither. Resolved once
+    # here: the environment goes to every SLURM call below, and the binary
+    # goes into the script, which cannot load a module itself.
+    slurm_env = {**os.environ, **_login_env("slurm", "singularity")}
+    search = slurm_env.get("PATH", "")
+
+    if shutil.which("sbatch", path=search) is None:
+        raise RuntimeError(
+            f"No sbatch in this environment or in a login shell, so this host "
+            f"({os.uname().nodename}) cannot submit SLURM jobs. Run from a "
+            f"submit host, or serve on this machine with "
+            f"Setup.LaunchLocalLLMServer(container=Setup.OLLAMA_CONTAINER).")
+
+    singularity_bin = shutil.which("singularity", path=search)
+    if singularity_bin is None:
+        raise RuntimeError(
+            f"No singularity in this environment or in a login shell; the "
+            f"batch script needs it to run {OLLAMA_CONTAINER}.")
+
     nodelist_line = f"#SBATCH --nodelist={nodelist}" if nodelist else ""
 
     log_path = Path(log_dir) / f"{job_name}.log"
@@ -972,12 +1067,14 @@ def LaunchLLMServer(
 
 set -euo pipefail
 
-module load singularity
-
-singularity exec --nv \\
+# Absolute path, not `module load`: a batch script runs under a non-login,
+# non-interactive bash, which never sources the profile that defines `module`.
+# The submitting process resolved this binary while it still had a shell to
+# ask.
+{singularity_bin} exec --nv \\
     --env OLLAMA_HOST=0.0.0.0:{port} \\
     --env OLLAMA_NUM_PARALLEL={num_parallel} \\
-    docker://ollama/ollama:0.18.0 \\
+    {OLLAMA_CONTAINER} \\
     bash -c '
         ollama serve &
         server_pid=$!
@@ -997,7 +1094,7 @@ singularity exec --nv \\
     # Submit job
     try:
         result = subprocess.run(["sbatch", "--parsable", script_path],
-                                check=True, text=True, capture_output=True)
+                                check=True, text=True, capture_output=True, env=slurm_env)
     except subprocess.CalledProcessError as exc:
         raise RuntimeError(f"sbatch failed:\n{exc.stderr}") from exc
 
@@ -1011,7 +1108,7 @@ singularity exec --nv \\
 
     while time.time() - start < timeout_seconds:
         q = subprocess.run(["squeue", "-j", job_id, "-h", "-o", "%T|%N|%R"],
-                           check=True, text=True, capture_output=True)
+                           check=True, text=True, capture_output=True, env=slurm_env)
         output = q.stdout.strip()
         elapsed = int(time.time() - start)
 
@@ -1032,7 +1129,7 @@ singularity exec --nv \\
             status = subprocess.run(
                 ["sacct", "-j", job_id, "--noheader", "--parsable2",
                  "--format=State,ExitCode"],
-                check=False, text=True, capture_output=True)
+                check=False, text=True, capture_output=True, env=slurm_env)
             status_text = status.stdout.strip()
             if status_text:
                 raise RuntimeError(f"Job {job_id} left squeue before becoming "
@@ -1043,7 +1140,7 @@ singularity exec --nv \\
 
         time.sleep(3)
     else:
-        subprocess.run(["scancel", job_id], check=False)
+        subprocess.run(["scancel", job_id], check=False, env=slurm_env)
         raise TimeoutError(f"Job {job_id} did not start within "
                            f"{timeout_seconds} seconds and was cancelled. "
                            f"Check SLURM reason and log: {log_path}")
@@ -1069,12 +1166,13 @@ singularity exec --nv \\
 
         time.sleep(5)
 
-    subprocess.run(["scancel", job_id], check=False)
+    subprocess.run(["scancel", job_id], check=False, env=slurm_env)
     raise TimeoutError(f"Ollama did not become ready within {timeout_seconds} "
                        f"seconds. Job {job_id} was cancelled. Log: {log_path}")
 
-def LaunchLocalLLMServer(model_name="gpt-oss:20b", port=11434, num_parallel=2,
-                         log_dir="", timeout_seconds=600, host="127.0.0.1"):
+def LaunchLocalLLMServer(model_name="gpt-oss:20b", port=12321, num_parallel=2,
+                         log_dir="", timeout_seconds=600, host="127.0.0.1",
+                         container=None, container_exec=None):
     """
     Start an Ollama server on this machine and wait until it holds the model.
 
@@ -1102,6 +1200,14 @@ def LaunchLocalLLMServer(model_name="gpt-oss:20b", port=11434, num_parallel=2,
         host: 127.0.0.1 keeps the server off the network. Use 0.0.0.0 only to
             reach it from another machine, and only on a trusted one - Ollama
             has no authentication.
+        container: run Ollama out of this image instead of a binary on PATH -
+            pass Setup.OLLAMA_CONTAINER for the one SLURM uses. This is the
+            usual case on a cluster: the node has singularity but no ollama,
+            and nothing can be installed into it. None uses the host's own
+            ollama, which suits a workstation.
+        container_exec: path to singularity or apptainer. Found on PATH when
+            not given, which fails if the kernel started before
+            `module load singularity`.
 
     Returns:
         dict with model_name, ollama_url, num_parallel, pid and node, plus
@@ -1111,24 +1217,45 @@ def LaunchLocalLLMServer(model_name="gpt-oss:20b", port=11434, num_parallel=2,
     log_path = Path(log_dir or ".") / "ollama-server.log"
     pull_env = {**os.environ, "OLLAMA_HOST": f"{host}:{port}"}
 
+    # How ollama gets invoked, settled once so `serve` and `pull` cannot end
+    # up disagreeing about which ollama they mean.
+    if container:
+        exe = _container_exec(container_exec)
+        # --nv only where there is a driver to bind: it fails outright on a
+        # CPU-only host, and the message says nothing about GPUs.
+        nv = ["--nv"] if shutil.which("nvidia-smi") else []
+        serve_cmd = [exe, "exec", *nv,
+                     "--env", f"OLLAMA_HOST={host}:{port}",
+                     "--env", f"OLLAMA_NUM_PARALLEL={num_parallel}",
+                     container, "ollama", "serve"]
+        # The client only has to reach the server, which shares the host's
+        # network namespace, so this one needs neither a GPU nor a parallelism
+        # setting - the server already has both.
+        pull_cmd = [exe, "exec", "--env", f"OLLAMA_HOST={host}:{port}",
+                    container, "ollama", "pull", model_name]
+    else:
+        serve_cmd = ["ollama", "serve"]
+        pull_cmd = ["ollama", "pull", model_name]
+
     try:
         requests.get(f"{url}/api/tags", timeout=2).raise_for_status()
         print(f"Ollama already listening at {url}; reusing it")
         pid, reused = None, True
     except requests.exceptions.RequestException:
-        if shutil.which("ollama") is None:
+        if not container and shutil.which("ollama") is None:
             raise RuntimeError(
                 f"ollama is not on PATH and nothing answers at {url}. Install "
-                f"it with `curl -fsSL https://ollama.com/install.sh | sh`, or "
-                f"pass ollama_url to Setup.LLMConfig if a server runs "
-                f"somewhere else.")
+                f"it with `curl -fsSL https://ollama.com/install.sh | sh`, "
+                f"serve it from the image instead with "
+                f"container=Setup.OLLAMA_CONTAINER, or pass ollama_url to "
+                f"Setup.LLMConfig if a server runs somewhere else.")
 
         log_path.parent.mkdir(parents=True, exist_ok=True)
         env = {**pull_env, "OLLAMA_NUM_PARALLEL": str(num_parallel)}
         # start_new_session so the server outlives the notebook kernel: a
         # restart should not take a loaded 20B model down with it.
         with open(log_path, "ab") as handle:
-            proc = subprocess.Popen(["ollama", "serve"], env=env,
+            proc = subprocess.Popen(serve_cmd, env=env,
                                     stdout=handle, stderr=subprocess.STDOUT,
                                     start_new_session=True)
         pid, reused = proc.pid, False
@@ -1156,7 +1283,7 @@ def LaunchLocalLLMServer(model_name="gpt-oss:20b", port=11434, num_parallel=2,
         # Streamed to the notebook rather than captured: a multi-gigabyte
         # download with no output is indistinguishable from a hang.
         print(f"Pulling {model_name} ...", flush=True)
-        if subprocess.run(["ollama", "pull", model_name], env=pull_env).returncode:
+        if subprocess.run(pull_cmd, env=pull_env).returncode:
             raise RuntimeError(
                 f"`ollama pull {model_name}` failed. Check the name against "
                 f"`ollama list` or the model library.")
@@ -1175,13 +1302,17 @@ def StopLLMServer(server):
     already running when RareCollab found it is left alone - adopting one does
     not make it ours to kill.
     """
+    # Cached after the first call, so asking again here is free.
+    slurm_env = {**os.environ, **_login_env("slurm")}
+
     if not isinstance(server, dict):
-        subprocess.run(["scancel", str(server)], check=True)
+        subprocess.run(["scancel", str(server)], check=True, env=slurm_env)
         print(f"Cancelled SLURM job {server}")
         return
 
     if server.get("job_id"):
-        subprocess.run(["scancel", str(server["job_id"])], check=True)
+        subprocess.run(["scancel", str(server["job_id"])], check=True,
+                       env=slurm_env)
         print(f"Cancelled SLURM job {server['job_id']}")
         return
 
@@ -1231,9 +1362,3 @@ def LLMConfig(model_name="gpt-oss:20b",
         "temperature": temperature,
         "num_parallel": num_parallel,
     }
-
-def StopLLMServer(job_id):
-    """Cancel an LLM server job launched by LaunchLLMServer."""
-    import subprocess
-    subprocess.run(["scancel", str(job_id)], check=True)
-    print(f"Cancelled job {job_id}")

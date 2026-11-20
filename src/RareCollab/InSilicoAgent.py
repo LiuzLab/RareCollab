@@ -6,9 +6,11 @@ import json
 import requests
 import numpy as np
 import pandas as pd
-from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from tqdm import tqdm
+from pathlib import Path
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from ._lib import _evidence_labels as _labels
 
 def agg_worst_value(col: str, s: pd.Series, fathmm_mode: str) -> float:
     vals = pd.to_numeric(s, errors="coerce")
@@ -240,7 +242,7 @@ def RunAgent(samplesheet, work_dir, llm_config, overwrite=False):
                 f"Run upstream pipeline steps first."
             )
 
-    DE_RANKING_THRESHOLD = 100
+    DE_RANKING_THRESHOLD = _labels.INSILICO_RANK_MAX
     SCORE_COLS = [
         "CADD_phred", "CADD_PHRED", "DANN_score", "REVEL_score", "fathmm_MKL_coding_score",
         "Polyphen2_HDIV_score", "Polyphen2_HVAR_score", "SIFT_score",
