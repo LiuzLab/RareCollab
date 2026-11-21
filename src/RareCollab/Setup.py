@@ -594,6 +594,13 @@ def LoadSamplesheet(csv_path, fulfill_empty_hpo=False):
         - hpo_path
 
     Optional column:
+        - sex : male | female | unknown
+            * column absent -> created and filled with 'unknown'.
+          Blank or missing values become 'unknown'; anything else is an
+          error. Needed only to interpret X and Y outside the
+          pseudoautosomal regions, where a son's X comes from his mother
+          alone, so without it those variants are reported as
+          uninterpretable rather than guessed at.
         - rna_path
             * column absent            -> proceed without RNA.
             * column present, all empty -> read in, then drop the column.
@@ -658,6 +665,34 @@ def LoadSamplesheet(csv_path, fulfill_empty_hpo=False):
     if duplicated:
         raise ValueError(f"Samplesheet contains duplicated sampleID values: {duplicated}")
     print('No empty or duplicated sample ID')
+
+    # ---- Optional sex column ----
+    # Created when absent, the way strand and pairedEnd are, so everything
+    # downstream can rely on the column existing. Absence is announced rather
+    # than rejected: a user with no family data loses nothing by it, while one
+    # who does needs telling what it costs them.
+    SEXES = {"male", "female", "unknown"}
+    if "sex" not in df.columns:
+        df["sex"] = "unknown"
+        print("No sex column found; all samples treated as sex=unknown. "
+              "Variants on X and Y outside the pseudoautosomal regions cannot "
+              "be interpreted without it - add a sex column with "
+              "male / female / unknown to enable them.")
+    else:
+        df["sex"] = df["sex"].fillna("unknown").astype(str).str.strip().str.lower()
+        df.loc[df["sex"] == "", "sex"] = "unknown"
+        bad_sex = ~df["sex"].isin(SEXES)
+        if bad_sex.any():
+            bad_rows = (df.index[bad_sex] + 2).tolist()
+            raise ValueError(
+                f"Samplesheet has unrecognised sex values at rows {bad_rows}: "
+                f"{sorted(set(df.loc[bad_sex, 'sex']))}. "
+                f"Use one of {sorted(SEXES)}.")
+        n_unknown = int((df["sex"] == "unknown").sum())
+        if n_unknown:
+            print(f"  {n_unknown} sample(s) with sex=unknown; their variants "
+                  f"on X and Y outside the pseudoautosomal regions will be "
+                  f"reported as uninterpretable")
 
     # ---- Optional rna_path column ----
     has_rna_col = "rna_path" in df.columns
@@ -933,6 +968,161 @@ def CheckLLMServer(ollama_url, model_name=None, timeout=5):
           + (f"; model={model_name}" if model_name else "")
           + f"; {len(models)} model(s) available")
     return models
+
+def LoadTrioSheet(csv_path, samplesheet):
+    """
+    Load and validate a family samplesheet: the probands' relatives.
+
+    Relatives are read for their genotypes only. They are never analysed as
+    cases, which is why they live in their own table rather than as rows of
+    the main samplesheet - a row there goes through the whole pipeline, and a
+    mother's VCF needs none of it.
+
+    Required columns:
+        - probandID : a sampleID in the main samplesheet. The family key.
+        - relation  : father | mother | sibling
+        - sampleID  : label for this relative. May also appear in the main
+                      samplesheet, which is how an affected sibling that is
+                      also a case of its own is expressed.
+        - vcf_path  : the relative's VCF or gVCF, bgzip-compressed.
+
+    Optional columns:
+        - sex      : male | female | unknown. Implied for father and mother;
+                     only siblings genuinely need it, and only to resolve
+                     hemizygosity on X.
+        - affected : affected | unaffected | unknown. Default unknown rather
+                     than unaffected: an affected parent transmitting a
+                     dominant variant is ordinary, and assuming otherwise
+                     turns the best segregation evidence into a contradiction.
+
+    Args:
+        csv_path:    path to the family samplesheet.
+        samplesheet: the loaded main samplesheet, used to check every
+                     probandID resolves.
+
+    Returns:
+        A validated DataFrame, one row per relative.
+    """
+    RELATIONS = {"father", "mother", "sibling"}
+    SEXES = {"male", "female", "unknown"}
+    AFFECTED = {"affected", "unaffected", "unknown"}
+    IMPLIED_SEX = {"father": "male", "mother": "female"}
+
+    csv_path = Path(csv_path)
+    if not csv_path.exists():
+        raise FileNotFoundError(f"Trio sheet not found: {csv_path}")
+
+    df = pd.read_csv(csv_path)
+    if df.empty:
+        raise ValueError("Trio sheet is empty.")
+
+    required = {"probandID", "relation", "sampleID", "vcf_path"}
+    missing = required - set(df.columns)
+    if missing:
+        raise ValueError(f"Trio sheet is missing required columns: {sorted(missing)}")
+
+    def rows_of(mask):
+        """Spreadsheet row numbers, for an error a user can act on."""
+        return (df.index[mask] + 2).tolist()
+
+    for col in ("probandID", "relation", "sampleID", "vcf_path"):
+        blank = df[col].isna() | (df[col].astype(str).str.strip() == "")
+        if blank.any():
+            raise ValueError(f"Trio sheet has empty {col} at rows: {rows_of(blank)}")
+        df[col] = df[col].astype(str).str.strip()
+
+    df["relation"] = df["relation"].str.lower()
+    bad = ~df["relation"].isin(RELATIONS)
+    if bad.any():
+        raise ValueError(
+            f"Trio sheet has unknown relation values at rows {rows_of(bad)}: "
+            f"{sorted(set(df.loc[bad, 'relation']))}. Use one of {sorted(RELATIONS)}.")
+
+    # A probandID that resolves to nothing annotates nothing, and would do so
+    # without a word. One typo would cost a whole family, so it is an error.
+    known = set(samplesheet["sampleID"].astype(str))
+    unknown_proband = ~df["probandID"].isin(known)
+    if unknown_proband.any():
+        raise ValueError(
+            f"Trio sheet rows {rows_of(unknown_proband)} name probandIDs that "
+            f"are not in the main samplesheet: "
+            f"{sorted(set(df.loc[unknown_proband, 'probandID']))}")
+
+    dup = df["sampleID"].duplicated(keep=False)
+    if dup.any():
+        raise ValueError(
+            f"Trio sheet has duplicate sampleIDs at rows {rows_of(dup)}: "
+            f"{sorted(set(df.loc[dup, 'sampleID']))}. "
+            f"One row per relative; a relative of two probands needs two "
+            f"distinct sampleIDs.")
+
+    for rel in ("father", "mother"):
+        counts = df[df["relation"] == rel].groupby("probandID").size()
+        many = counts[counts > 1]
+        if len(many):
+            raise ValueError(
+                f"These probands have more than one {rel}: {list(many.index)}")
+
+    missing_vcf = ~df["vcf_path"].map(lambda p: Path(p).exists())
+    if missing_vcf.any():
+        raise ValueError(
+            f"Trio sheet rows {rows_of(missing_vcf)} point at VCF files that "
+            f"do not exist: {df.loc[missing_vcf, 'vcf_path'].tolist()}")
+
+    # A missing index only costs speed - the scan falls back to reading the
+    # whole file - so it is a warning, not an error.
+    no_index = ~df["vcf_path"].map(
+        lambda p: Path(str(p) + ".tbi").exists() or Path(str(p) + ".csi").exists())
+    if no_index.any():
+        print(f"  WARNING: no .tbi/.csi index beside {int(no_index.sum())} VCF(s); "
+              f"those will be scanned linearly, which is slow for a gVCF:")
+        for p in df.loc[no_index, "vcf_path"]:
+            print(f"    {p}")
+
+    # sex: implied for parents, and a contradiction there usually means the
+    # whole row was filled in against the wrong relative.
+    if "sex" not in df.columns:
+        df["sex"] = "unknown"
+    df["sex"] = df["sex"].fillna("unknown").astype(str).str.strip().str.lower()
+    df.loc[df["sex"] == "", "sex"] = "unknown"
+    bad_sex = ~df["sex"].isin(SEXES)
+    if bad_sex.any():
+        raise ValueError(
+            f"Trio sheet has unknown sex values at rows {rows_of(bad_sex)}: "
+            f"{sorted(set(df.loc[bad_sex, 'sex']))}. Use one of {sorted(SEXES)}.")
+    for rel, implied in IMPLIED_SEX.items():
+        wrong = (df["relation"] == rel) & (df["sex"] != implied) & (df["sex"] != "unknown")
+        if wrong.any():
+            print(f"  WARNING: rows {rows_of(wrong)} are '{rel}' but sex is not "
+                  f"'{implied}'; check the row is not describing someone else")
+        df.loc[df["relation"] == rel, "sex"] = implied
+
+    if "affected" not in df.columns:
+        df["affected"] = "unknown"
+    df["affected"] = df["affected"].fillna("unknown").astype(str).str.strip().str.lower()
+    df.loc[df["affected"] == "", "affected"] = "unknown"
+    bad_aff = ~df["affected"].isin(AFFECTED)
+    if bad_aff.any():
+        raise ValueError(
+            f"Trio sheet has unknown affected values at rows {rows_of(bad_aff)}: "
+            f"{sorted(set(df.loc[bad_aff, 'affected']))}. "
+            f"Use one of {sorted(AFFECTED)}.")
+
+    df = df[["probandID", "relation", "sampleID", "vcf_path", "sex", "affected"]]
+
+    print(f"Trio sheet: {len(df)} relative(s) for "
+          f"{df['probandID'].nunique()} of {len(known)} proband(s)")
+    for pid, sub in df.groupby("probandID"):
+        have = ", ".join(sorted(sub["relation"]))
+        print(f"  {pid}: {have}")
+    silent = sorted(known - set(df["probandID"]))
+    if silent:
+        print(f"  no relatives supplied for {len(silent)} proband(s): "
+              f"{', '.join(silent)}")
+
+    return df
+
+
 
 OLLAMA_CONTAINER = "docker://ollama/ollama:0.18.0"
 

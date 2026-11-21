@@ -6,6 +6,7 @@ from . import InSilicoAgent
 from . import PhenotypeAgent
 from . import RNAAgent
 from . import Integration
+from . import Trio
 
 __all__ = [
     "Setup",
@@ -16,4 +17,5 @@ __all__ = [
     "PhenotypeAgent",
     "RNAAgent",
     "Integration",
+    "Trio",
 ]

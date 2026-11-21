@@ -1,0 +1,592 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__TITLE__</title>
+<style>
+:root {
+  --bg: #f4f6f6; --surface: #ffffff; --ink: #1b2a30; --muted: #5f7179; --faint: #8a9aa1;
+  --line: #d8e0e3; --line-soft: #e8edef; --accent: #1f6f78; --accent-soft: #e1eff0;
+  --pos-bg: #e3f2e8; --pos-ink: #1f6b3e; --weak-bg: #fbf0dc; --weak-ink: #8a5a10;
+  --neg-bg: #f8e4e1; --neg-ink: #9a3328; --neu-bg: #eceff1; --neu-ink: #4f5f66;
+  --mark: #a86a10; --tip-bg: #1b2a30; --tip-ink: #ffffff;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #11181b; --surface: #182125; --ink: #e2e9ec; --muted: #94a5ac; --faint: #6f8188;
+    --line: #2b383e; --line-soft: #222d32; --accent: #5fb3bb; --accent-soft: #1b3236;
+    --pos-bg: #1c3526; --pos-ink: #8ed6a8; --weak-bg: #3a2f1a; --weak-ink: #e9c27d;
+    --neg-bg: #3d2220; --neg-ink: #f0a198; --neu-bg: #253035; --neu-ink: #b3c1c7;
+    --mark: #e0a84a; --tip-bg: #e2e9ec; --tip-ink: #11181b;
+  }
+}
+*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--bg); color: var(--ink);
+  font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
+a { color: var(--accent); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+button, input { font: inherit; color: inherit; }
+
+header.top { position: sticky; top: 0; z-index: 30; background: var(--surface); border-bottom: 1px solid var(--line); }
+.bar { max-width: 1440px; margin: 0 auto; padding: 0 20px; height: 52px; display: flex; align-items: center; gap: 24px; }
+.brand { font-weight: 700; }
+.bar a { text-decoration: none; font-weight: 500; }
+main { max-width: 1440px; margin: 0 auto; padding: 26px 20px 64px; }
+h1 { font-size: 26px; line-height: 1.2; margin: 0 0 16px; }
+.muted { color: var(--muted); } .small { font-size: 13px; }
+.empty-val { color: var(--faint); }
+.gene { font-weight: 600; }
+.seq { font-family: var(--mono); font-size: 13px; }
+
+.facts { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px 28px; margin: 0 0 20px; }
+.facts dt { font-size: 13px; color: var(--muted); }
+.facts dd { margin: 2px 0 0; font-weight: 500; overflow-wrap: anywhere; }
+
+/* ---- Tabs: Summary + one closable tab per opened variant ---- */
+.tabs { position: sticky; top: 52px; z-index: 20; background: var(--bg); display: flex; gap: 2px;
+  border-bottom: 1px solid var(--line); overflow-x: auto; scrollbar-width: thin; }
+.tab { display: inline-flex; align-items: center; flex: none; border-bottom: 2px solid transparent; margin-bottom: -1px; }
+.tab a { color: var(--muted); text-decoration: none; padding: 10px 12px; font-weight: 500; white-space: nowrap;
+  max-width: 260px; overflow: hidden; text-overflow: ellipsis; }
+.tab.vtab a { padding-right: 4px; }
+.tab.active { border-bottom-color: var(--accent); }
+.tab.active a { color: var(--accent); }
+.tab .close { border: 0; background: none; color: var(--faint); cursor: pointer; width: 24px; height: 24px; border-radius: 4px;
+  font-size: 16px; line-height: 1; margin-right: 4px; }
+.tab .close:hover { background: var(--line-soft); color: var(--ink); }
+.panel { padding: 20px 0; }
+
+.badge { display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 12.5px; font-weight: 600; white-space: nowrap; }
+.b-pos { background: var(--pos-bg); color: var(--pos-ink); }
+.b-weak { background: var(--weak-bg); color: var(--weak-ink); }
+.b-neg { background: var(--neg-bg); color: var(--neg-ink); }
+.b-neu { background: var(--neu-bg); color: var(--neu-ink); }
+.b-none { background: transparent; color: var(--faint); border: 1px solid var(--line); font-weight: 500; }
+.tag { display: block; margin-top: 3px; font-size: 11.5px; font-weight: 600; color: var(--mark); }
+.gtrio { display: block; margin-top: 4px; }
+.gtrio .badge { font-size: 11.5px; padding: 1px 6px; }
+.ev { display: flex; flex-wrap: wrap; gap: 6px 10px; }
+.ev-item { display: inline-flex; align-items: center; gap: 4px; font-size: 12.5px; color: var(--muted); }
+.rules { margin-top: 6px; font-size: 12.5px; color: var(--muted); }
+
+/* Clip long values to one line; the full value is in the title / detail page */
+.clip { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ---- Summary: candidate table ---- */
+.s-tools { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; margin-bottom: 12px; }
+.s-tools input[type=search] { border: 1px solid var(--line); border-radius: 6px; padding: 6px 10px; background: var(--surface); width: 260px; }
+.table-wrap { overflow-x: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; }
+table.cands { border-collapse: collapse; width: 100%; min-width: 980px; font-size: 14px; table-layout: fixed; }
+table.cands th, table.cands td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--line-soft); vertical-align: top; }
+table.cands th { font-size: 12.5px; color: var(--muted); font-weight: 600; white-space: nowrap; background: var(--surface); }
+table.cands td { overflow: hidden; }
+table.cands td.c-ev { overflow: visible; }
+table.cands tbody tr { cursor: pointer; }
+table.cands tbody tr:hover { background: var(--accent-soft); }
+table.cands tbody tr:last-child td { border-bottom: 0; }
+table.cands tbody tr.opened td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
+table.cands td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.c-rank { font-weight: 600; color: var(--muted); }
+.c-loc { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.len { display: block; font-size: 11.5px; color: var(--faint); }
+.pager { display: flex; align-items: center; gap: 12px; margin-top: 12px; color: var(--muted); font-size: 14px; }
+.pager button { background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 5px 12px; cursor: pointer; }
+.pager button:disabled { opacity: .45; cursor: default; }
+.empty { padding: 32px; text-align: center; color: var(--muted); }
+
+/* ---- Variant detail ---- */
+.vtitle { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 14px; margin: 4px 0 18px; }
+.vtitle h2 { font-size: 24px; margin: 0; line-height: 1.2; }
+.vtitle .vid { flex: 1 1 200px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+.pill { display: inline-block; padding: 2px 10px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); font-weight: 600; font-size: 13px; }
+
+.block { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; margin-bottom: 16px; }
+.bhead { display: flex; align-items: center; gap: 12px; padding: 12px 16px; border-bottom: 1px solid var(--line-soft); }
+.bhead h3, .bsum h3 { font-size: 15.5px; margin: 0; }
+.bhead .grow { flex: 1; }
+.bnote { margin: 0; padding: 10px 16px 0; font-size: 13px; color: var(--muted); }
+
+/* Collapsible block (RNA): the summary acts as the block header */
+details.block > summary.bsum { display: flex; align-items: center; gap: 10px; padding: 12px 16px; cursor: pointer; list-style: none; }
+details.block[open] > summary.bsum { border-bottom: 1px solid var(--line-soft); }
+details > summary::-webkit-details-marker { display: none; }
+.chev { display: inline-block; width: 10px; color: var(--faint); transition: transform .15s; }
+details[open] > summary .chev { transform: rotate(90deg); }
+@media (prefers-reduced-motion: reduce) { .chev { transition: none; } }
+
+/* Fact tiles */
+dl.fgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 14px 24px; margin: 0; padding: 14px 16px; }
+dl.fgrid dt { font-size: 12.5px; color: var(--muted); }
+dl.fgrid dd { margin: 2px 0 0; font-weight: 500; min-width: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+ul.vlist { list-style: none; margin: 0; padding: 0; }
+ul.vlist li { padding-left: 11px; text-indent: -11px; }
+ul.vlist li + li { margin-top: 2px; }
+ul.vlist li::before { content: "· "; color: var(--faint); }
+.subline { font-size: 12.5px; font-weight: 400; color: var(--muted); }
+.more-row { padding: 0 16px 12px; font-size: 13px; }
+.linkbtn { border: 0; background: none; color: var(--accent); cursor: pointer; padding: 0; font-size: 13px; text-decoration: underline; }
+.seqbox { margin-top: 6px; max-height: 12em; overflow: auto; font-family: var(--mono); font-size: 12.5px; word-break: break-all;
+  font-weight: 400; background: var(--bg); border: 1px solid var(--line-soft); border-radius: 4px; padding: 6px 8px; }
+
+/* LLM evidence modules */
+.rules-row { padding: 12px 16px; border-bottom: 1px solid var(--line-soft); font-size: 14px; }
+.rules-row .label { font-size: 12.5px; color: var(--muted); display: block; }
+details.module { border-bottom: 1px solid var(--line-soft); }
+details.module:last-child { border-bottom: 0; }
+details.module > summary { display: flex; align-items: center; gap: 10px; padding: 11px 16px; cursor: pointer; list-style: none; }
+details.module > summary:hover { background: var(--accent-soft); }
+.mname { display: inline-flex; align-items: center; gap: 8px; min-width: 210px; font-weight: 600; font-size: 14.5px; }
+.cat { font-size: 11.5px; font-weight: 600; color: var(--muted); border: 1px solid var(--line); border-radius: 4px; padding: 0 6px; }
+.mextra { font-size: 13px; color: var(--muted); }
+.mbody { padding: 2px 16px 16px 36px; }
+.reasoning { white-space: pre-wrap; font-size: 14px; line-height: 1.6; max-width: 82ch; overflow-wrap: anywhere; }
+
+.tip { display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; margin-left: 4px;
+  border-radius: 50%; border: 1px solid currentColor; font-size: 10.5px; font-weight: 700; cursor: help; vertical-align: 1px; color: var(--faint); }
+.tip:hover, .tip:focus { color: var(--accent); }
+.tip-box { position: fixed; z-index: 50; max-width: 300px; padding: 8px 10px; border-radius: 6px; font-size: 12.5px; font-weight: 400;
+  line-height: 1.4; background: var(--tip-bg); color: var(--tip-ink); pointer-events: none; box-shadow: 0 4px 14px rgba(0,0,0,.18); }
+/* Patient identity, above the per-variant work */
+.patient { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 2px 0 14px; }
+.patient .sex { display: inline-block; padding: 2px 10px; border-radius: 999px;
+  background: var(--neu-bg); color: var(--neu-ink); font-size: 13px; font-weight: 600; }
+.hpo { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 20px; }
+.hpo .term { display: inline-block; padding: 2px 9px; border-radius: 4px;
+  background: var(--surface); border: 1px solid var(--line); font-size: 12.5px; }
+.hpo .term code { color: var(--muted); font-family: var(--mono); font-size: 11.5px; margin-right: 5px; }
+.hpo .none { color: var(--muted); font-size: 13px; }
+.b-trio { background: var(--accent-soft); color: var(--accent); }
+</style>
+<!-- Read on its own by the index builder, which needs a few fields and not
+     the megabytes of variant data further down. Kept in <head> so that
+     reading the first few kilobytes of the file is enough. -->
+<script id="rc-summary" type="application/json">__SUMMARY__</script>
+</head>
+<body>
+<header class="top"><div class="bar"><span class="brand">RareCollab report</span><span id="back"></span></div></header>
+<main>
+  <h1 id="title"></h1>
+  <div class="patient" id="patient"></div>
+  <div class="hpo" id="hpo"></div>
+  <dl class="facts" id="facts"></dl>
+  <div id="tabs-anchor"></div>
+  <nav class="tabs" id="tabs" aria-label="Report sections"></nav>
+  <div class="panel" id="panel"></div>
+</main>
+<script id="report-data" type="application/json">__DATA__</script>
+<script>
+"use strict";
+const D = JSON.parse(document.getElementById("report-data").textContent);
+const COLS = D.columns;
+const COLSET = new Set(COLS);
+const L = D.layout;
+const HIDDEN = new Set(L.hidden);
+
+// Parse chrom_pos_ref_alt from varId (ref/alt are not separate columns)
+function splitVarId(id) {
+  const p = String(id ?? "").split("_");
+  return p.length >= 4 ? { ref: p[2], alt: p.slice(3).join("_") } : { ref: null, alt: null };
+}
+const ROWS = D.data.map(a => {
+  const o = {}; COLS.forEach((c, i) => { o[c] = a[i]; });
+  const s = splitVarId(o.varId); o._ref = s.ref; o._alt = s.alt;
+  return o;
+});
+const panel = document.getElementById("panel");
+
+// ---------- helpers ----------
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const isEmpty = v => v === null || v === undefined || v === "";
+const isZeroOrEmpty = v => isEmpty(v) || (typeof v !== "boolean" && String(v).trim() !== "" && Number(v) === 0);
+const dash = '<span class="empty-val">—</span>';
+// Machine labels such as de_novo and mother_ref_block, written out as words.
+const words = s => esc(String(s ?? "").replace(/_/g, " "));
+function fmtNum(v) {
+  const n = Number(v);
+  if (typeof v === "boolean" || !Number.isFinite(n)) return esc(v);
+  if (Number.isInteger(n)) return String(n);
+  if (Math.abs(n) < 1e-3) return n.toExponential(2);
+  return String(Number(n.toPrecision(4)));
+}
+function fmtInt(v) { const n = Number(v); return (typeof v !== "boolean" && Number.isFinite(n)) ? String(Math.round(n)) : esc(v); }
+const fmtText = v => typeof v === "boolean" ? (v ? "True" : "False") : esc(v);
+const isTrue = v => v === true || v === 1 || String(v).toLowerCase() === "true" || String(v) === "1";
+
+// Readable values for coded columns
+const ZYG_TEXT = { 0: "Unknown", 1: "Heterozygous", 2: "Homozygous" };
+const zygText = v => isEmpty(v) ? dash : esc(ZYG_TEXT[Math.round(Number(v))] ?? v);
+function inheritanceText(v) {
+  if (isEmpty(v.dominant) && isEmpty(v.recessive)) return dash;
+  const d = isTrue(v.dominant), r = isTrue(v.recessive);
+  return d && r ? "Dominant and recessive" : d ? "Dominant" : r ? "Recessive" : "Not reported";
+}
+function frameshiftText(v) {
+  if (isEmpty(v.cons_frameshift_variant) && isEmpty(v.frame_shift)) return dash;
+  // frame_shift = frameshift consequence AND a stop codon in HGVSp (RareCollab Integration.py)
+  return isTrue(v.frame_shift) ? "Yes, with premature stop" : isTrue(v.cons_frameshift_variant) ? "Yes" : "No";
+}
+const location_ = v => isEmpty(v.Chromosome) ? null : `${v.Chromosome}${isEmpty(v.Pos) ? "" : ":" + fmtInt(v.Pos)}`;
+
+// Long value with a "Show full" toggle (detail page)
+function longValue(s, limit, unit, mono) {
+  s = String(s);
+  const cls = mono ? "seq" : "";
+  if (s.length <= limit) return `<span class="${cls}">${esc(s)}</span>`;
+  return `<span class="${cls}">${esc(s.slice(0, 40))}…</span> <span class="subline">${s.length} ${unit}</span>
+    <button class="linkbtn" data-more>Show full</button><div class="seqbox" hidden>${esc(s)}</div>`;
+}
+const seqDetail = s => isEmpty(s) ? dash : longValue(s, 60, "bp", true);
+function hgvsDetail(v) {
+  if (isEmpty(v) || v === "-") return dash;
+  const s = String(v), k = s.indexOf(":");
+  const main = k >= 0 ? s.slice(k + 1) : s, id = k >= 0 ? s.slice(0, k) : "";
+  return longValue(main, 60, "characters", false) + (id ? `<div class="subline">${esc(id)}</div>` : "");
+}
+
+// Table cells: one line, clipped; long sequences show their length underneath
+function seqCell(s) {
+  if (isEmpty(s)) return dash;
+  s = String(s);
+  if (s.length <= 12) return `<span class="seq">${esc(s)}</span>`;
+  return `<span class="seq clip" title="${s.length <= 500 ? esc(s) : ""}">${esc(s.slice(0, 40))}</span><span class="len">${s.length} bp</span>`;
+}
+function hgvsCell(v) {
+  if (isEmpty(v) || v === "-") return dash;
+  const s = String(v), k = s.indexOf(":");
+  const main = k >= 0 ? s.slice(k + 1) : s, id = k >= 0 ? s.slice(0, k) : "";
+  return `<span class="clip" title="${esc(s.length <= 500 ? s : main.slice(0, 500) + "…")}">${esc(main)}</span>` +
+         (id ? `<span class="clip small muted">${esc(id)}</span>` : "");
+}
+const shortChange = v => {
+  const p = isEmpty(v.HGVSp) || v.HGVSp === "-" ? v.HGVSc : v.HGVSp;
+  if (isEmpty(p) || p === "-") return String(v.varId ?? "");
+  const s = String(p); return s.includes(":") ? s.slice(s.indexOf(":") + 1) : s;
+};
+const tabLabel = i => `${ROWS[i].geneSymbol ?? "?"} ${shortChange(ROWS[i])}`;
+
+// Evidence conclusion -> badge color (negative first: "Not Fit" contains "Fit")
+function badgeClass(v) {
+  const s = String(v).toLowerCase();
+  if (/against|not fit|no evidence|benign|contradict/.test(s)) return "b-neg";
+  if (/convincing|strong|good fit|supporting|pathogenic/.test(s)) return "b-pos";
+  if (/weak|partial|moderate|possible/.test(s)) return "b-weak";
+  return "b-neu";
+}
+const badge = v => isEmpty(v) ? dash : `<span class="badge ${badgeClass(v)}">${esc(v)}</span>`;
+const rankOf = i => isEmpty(ROWS[i].PairWiseEntityRank) ? String(i + 1) : fmtInt(ROWS[i].PairWiseEntityRank);
+const MODULES = L.evidence.filter(m => !HIDDEN.has(m.conclusion) && (COLSET.has(m.conclusion) || COLSET.has(m.reasoning)));
+const evBadges = v => MODULES.filter(m => !isEmpty(v[m.conclusion]))
+  .map(m => `<span class="ev-item">${esc(m.short)} ${badge(v[m.conclusion])}</span>`).join("");
+
+// Compound het partner: `partner` column, else parse group id (sample|gene|CH|varA|varB)
+function chPartners(v) {
+  if (!isEmpty(v.partner)) return [String(v.partner)];
+  if (isEmpty(v.compound_het_group_id)) return [];
+  return String(v.compound_het_group_id).split("|").slice(3).filter(x => x && x !== String(v.varId));
+}
+const rowByVarId = new Map(ROWS.map((r, i) => [String(r.varId), i]));
+
+// One shared tooltip, positioned next to the hovered (i)
+const tipBox = document.createElement("div");
+tipBox.className = "tip-box"; tipBox.hidden = true; document.body.appendChild(tipBox);
+function showTip(el) {
+  tipBox.textContent = el.dataset.tip; tipBox.hidden = false;
+  const r = el.getBoundingClientRect(), w = tipBox.offsetWidth;
+  tipBox.style.left = Math.max(8, Math.min(r.left, innerWidth - w - 8)) + "px";
+  tipBox.style.top = (r.bottom + 6) + "px";
+}
+document.addEventListener("mouseover", e => { const t = e.target.closest(".tip"); if (t) showTip(t); });
+document.addEventListener("mouseout",  e => { if (e.target.closest(".tip")) tipBox.hidden = true; });
+document.addEventListener("focusin",   e => { const t = e.target.closest(".tip"); if (t) showTip(t); });
+document.addEventListener("focusout",  e => { if (e.target.closest(".tip")) tipBox.hidden = true; });
+document.addEventListener("scroll", () => { tipBox.hidden = true; }, true);
+const tipHTML = t => t ? `<span class="tip" tabindex="0" data-tip="${esc(t)}" aria-label="${esc(t)}">i</span>` : "";
+
+// ---------- header ----------
+document.title = `${D.sample_id} | RareCollab report`;
+document.getElementById("title").textContent = D.sample_id;
+if (D.index_href) document.getElementById("back").innerHTML = `<a href="${esc(D.index_href)}">All samples</a>`;
+const topRow = ROWS[0];
+const nGenes = new Set(ROWS.map(r => r.geneSymbol).filter(g => !isEmpty(g))).size;
+document.getElementById("facts").innerHTML = `
+  <div><dt>Candidate variants</dt><dd>${ROWS.length.toLocaleString()} <span class="muted small">in ${nGenes} genes</span></dd></div>
+  <div><dt>Top candidate</dt><dd>${topRow ? `<span class="gene">${esc(topRow.geneSymbol)}</span>
+      <span class="muted small">${esc(shortChange(topRow))}</span>` : dash}</dd></div>
+  <div><dt>Report generated</dt><dd>${esc(D.generated)}</dd></div>
+  <div><dt>Source file</dt><dd class="small">${esc(D.source_name)}</dd></div>`;
+
+// ---------- patient ----------
+const P = D.patient || {};
+const SEX_TEXT = { male: "Male", female: "Female", unknown: "Sex not recorded" };
+document.getElementById("patient").innerHTML = [
+  `<span class="sex">${esc(SEX_TEXT[String(P.sex || "unknown").toLowerCase()] ?? P.sex)}</span>`,
+  P.analysis_name ? `<span class="muted small">analysis: ${esc(P.analysis_name)}</span>` : "",
+].join("");
+const hpoTerms = Array.isArray(P.hpo_terms) ? P.hpo_terms : [];
+document.getElementById("hpo").innerHTML = hpoTerms.length
+  ? hpoTerms.map(t => `<span class="term"><code>${esc(t[0])}</code>${esc(t[1])}</span>`).join("")
+  : `<span class="none">No HPO terms were supplied for this patient.</span>`;
+
+// Transmission: under the gene in the candidate list, and on the Family
+// block's own heading once a variant is open - the block it was read from.
+// One neutral colour on purpose: whether a transmission supports the
+// diagnosis depends on the gene's inheritance model, which is a separate
+// judgement and not shown here.
+const TRIO_SILENT = new Set(["no_relatives", "not_annotated", "proband_uncalled",
+                             "not_applicable", "unresolved"]);
+const trioBadge = v => isEmpty(v.trio_origin) || TRIO_SILENT.has(String(v.trio_origin))
+  ? "" : `<span class="badge b-trio">${words(v.trio_origin)}</span>`;
+
+// Columns a detail section may show on its heading, keyed by column name, so
+// the section descriptor names a column and the rendering stays here.
+const SECTION_BADGE = { trio_origin: trioBadge };
+
+// ---------- state in the URL: #view=summary|<row>&open=<row>,<row> ----------
+const state = { view: "summary", open: [] };
+const S = { filter: "", page: 1, scrollY: 0 };   // Summary table state (kept while the page is open)
+const PAGE_SIZE = 50;
+
+function hashFor(view, open) {
+  return "#view=" + view + (open.length ? "&open=" + open.join(",") : "");
+}
+function openVariant(i) {
+  const open = state.open.includes(i) ? state.open : [...state.open, i];
+  location.hash = hashFor(i, open);
+}
+function closeVariant(i) {
+  const pos = state.open.indexOf(i);
+  const open = state.open.filter(x => x !== i);
+  let view = state.view;
+  if (view === i) view = open.length ? open[Math.max(0, pos - 1)] : "summary";
+  location.hash = hashFor(view, open);
+}
+
+function renderTabs() {
+  const tabs = [`<span class="tab ${state.view === "summary" ? "active" : ""}">
+      <a href="${hashFor("summary", state.open)}" ${state.view === "summary" ? 'aria-current="page"' : ""}>Summary</a></span>`]
+    .concat(state.open.map(i => {
+      const label = tabLabel(i), on = state.view === i;
+      return `<span class="tab vtab ${on ? "active" : ""}">
+        <a href="${hashFor(i, state.open)}" title="${esc(label)}" ${on ? 'aria-current="page"' : ""}>${esc(label)}</a>
+        <button class="close" data-close="${i}" aria-label="Close ${esc(label)}" title="Close">×</button></span>`;
+    }));
+  const nav = document.getElementById("tabs");
+  nav.innerHTML = tabs.join("");
+  nav.querySelectorAll("[data-close]").forEach(b => b.onclick = () => closeVariant(Number(b.dataset.close)));
+  nav.querySelector(".tab.active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+}
+
+// ---------- Summary ----------
+function renderSummary() {
+  panel.innerHTML = `
+    <div class="s-tools">
+      <input id="sfilter" type="search" placeholder="Filter by gene or variant" aria-label="Filter candidates" value="${esc(S.filter)}">
+      <span class="muted small">Candidates in RareCollab's final order. Select a row to open the variant in its own tab.</span>
+    </div>
+    <div id="stable"></div>
+    <div class="pager" id="pager"></div>`;
+  let t = null;
+  document.getElementById("sfilter").oninput = e => {
+    clearTimeout(t); t = setTimeout(() => { S.filter = e.target.value.trim(); S.page = 1; drawSummary(); }, 200);
+  };
+  drawSummary();
+}
+
+function drawSummary() {
+  const term = S.filter.toLowerCase();
+  const matches = ROWS.map((v, i) => i).filter(i => !term ||
+    ["geneSymbol", "varId", "HGVSc", "HGVSp"].some(k => !isEmpty(ROWS[i][k]) && String(ROWS[i][k]).toLowerCase().includes(term)));
+  const pages = Math.max(1, Math.ceil(matches.length / PAGE_SIZE));
+  S.page = Math.min(Math.max(1, S.page), pages);
+  const pageRows = matches.slice((S.page - 1) * PAGE_SIZE, S.page * PAGE_SIZE);
+
+  // Fixed column widths: long values are clipped inside their cell, Evidence takes the remaining width
+  const colgroup = `<colgroup><col style="width:56px"><col style="width:140px"><col style="width:150px">
+    <col style="width:180px"><col style="width:180px"><col></colgroup>`;
+  const head = `<tr><th class="c-rank">Rank</th><th>Gene</th><th>Location</th>
+    <th>HGVSc</th><th>HGVSp</th><th>Evidence</th></tr>`;
+  const body = pageRows.map(i => {
+    const v = ROWS[i], mates = chPartners(v), loc = location_(v);
+    return `<tr data-row="${i}" tabindex="0" class="${state.open.includes(i) ? "opened" : ""}">
+      <td class="c-rank num">${rankOf(i)}</td>
+      <td><span class="gene clip">${esc(v.geneSymbol ?? "")}</span>
+        ${mates.length ? `<span class="tag clip" title="Compound het with ${esc(mates.join(", "))}">Compound het</span>` : ""}
+        ${trioBadge(v) ? `<span class="gtrio">${trioBadge(v)}</span>` : ""}</td>
+      <td class="c-loc">${loc ? esc(loc) : dash}</td>
+      <td>${hgvsCell(v.HGVSc)}</td>
+      <td>${hgvsCell(v.HGVSp)}</td>
+      <td class="c-ev"><div class="ev">${evBadges(v) || '<span class="muted small">No module conclusions</span>'}</div></td>
+    </tr>`;
+  }).join("");
+
+  document.getElementById("stable").innerHTML = matches.length
+    ? `<div class="table-wrap"><table class="cands">${colgroup}<thead>${head}</thead><tbody>${body}</tbody></table></div>`
+    : `<div class="table-wrap"><div class="empty">No candidates match “${esc(S.filter)}”. Clear the filter to see all ${ROWS.length}.</div></div>`;
+  document.querySelectorAll("#stable tr[data-row]").forEach(tr => {
+    const go = () => openVariant(Number(tr.dataset.row));
+    tr.onclick = go;
+    tr.onkeydown = e => { if (e.key === "Enter") go(); };
+  });
+
+  const first = (S.page - 1) * PAGE_SIZE + 1, last = first + pageRows.length - 1;
+  document.getElementById("pager").innerHTML = matches.length > PAGE_SIZE || term ? `
+    <button id="prev" ${S.page <= 1 ? "disabled" : ""}>Previous</button>
+    <span>${first}–${last} of ${matches.length}${term ? ` matching (${ROWS.length} total)` : ""}</span>
+    <button id="next" ${S.page >= pages ? "disabled" : ""}>Next</button>` : "";
+  const prev = document.getElementById("prev"), next = document.getElementById("next");
+  if (prev) prev.onclick = () => { S.page--; drawSummary(); };
+  if (next) next.onclick = () => { S.page++; drawSummary(); };
+}
+
+// ---------- Variant detail ----------
+const tile = (label, value, tip) => `<div><dt>${esc(label)}${tipHTML(tip)}</dt><dd>${value}</dd></div>`;
+
+// "SIB_A|carries|affected" -> SIB_A on its own line, the rest after it.
+function sibItem(s) {
+  const p = String(s).split("|").map(x => x.trim()).filter(Boolean);
+  if (p.length < 2) return words(s);
+  return `<b>${esc(p[0])}</b> ${esc(p.slice(1).join(", ").replace(/_/g, " "))}`;
+}
+
+function fieldValue(c, v) {
+  if (isEmpty(v)) return dash;
+  if (c.kind === "int") return fmtInt(v);
+  if (c.kind === "num") return fmtNum(v);
+  // Semicolon-joined machine strings get one item per line. Read as one
+  // string they wrap mid-word and leave the reader splitting on delimiters.
+  if (c.kind === "list" || c.kind === "sibs") {
+    const items = String(v).split(";").map(s => s.trim()).filter(Boolean);
+    if (!items.length) return dash;
+    return `<ul class="vlist">${items.map(s =>
+      `<li>${c.kind === "sibs" ? sibItem(s) : words(s)}</li>`).join("")}</ul>`;
+  }
+  return longValue(typeof v === "boolean" ? (v ? "True" : "False") : v, 200, "characters", false);
+}
+
+function variantInfoBlock(v) {
+  const mates = chPartners(v);
+  const mateLinks = mates.map(id => rowByVarId.has(id)
+    ? `<a href="#" data-open="${rowByVarId.get(id)}">${esc(id)}</a>` : esc(id)).join("<br>");
+  const loc = location_(v);
+  return `<section class="block">
+    <div class="bhead"><h3>Variant information</h3></div>
+    <dl class="fgrid">
+      ${tile("Location", loc ? esc(loc) : dash)}
+      ${tile("Ref", seqDetail(v._ref))}
+      ${tile("Alt", seqDetail(v._alt))}
+      ${tile("HGVSc", hgvsDetail(v.HGVSc))}
+      ${tile("HGVSp", hgvsDetail(v.HGVSp))}
+      ${tile("Zygosity", zygText(v.zyg))}
+      ${tile("Disease inheritance", inheritanceText(v), "Inheritance of the diseases known for this gene; a gene can have both dominant and recessive disorders")}
+      ${tile("Frameshift", frameshiftText(v))}
+      ${mates.length ? tile("Compound het partner", mateLinks) : ""}
+    </dl>
+  </section>`;
+}
+
+function sectionBlock(sec, v) {
+  const cols = sec.columns.filter(c => COLSET.has(c.key) && !HIDDEN.has(c.key));
+  if (!cols.length) return "";
+  // A section may put one of its own values on its heading, where it reads as
+  // the block's conclusion and stays visible while the block is shut.
+  const headBadge = (sec.badge && SECTION_BADGE[sec.badge]) ? SECTION_BADGE[sec.badge](v) : "";
+  const filled = cols.filter(c => !isEmpty(v[c.key])), blank = cols.filter(c => isEmpty(v[c.key]));
+  const tiles = list => list.map(c => tile(c.label, fieldValue(c, v[c.key]), c.tip)).join("");
+  const body = `
+    ${filled.length ? `<dl class="fgrid">${tiles(filled)}</dl>` : `<p class="bnote" style="padding-bottom:12px">No values for this variant.</p>`}
+    ${blank.length ? `<div class="more-row"><button class="linkbtn" data-empty>Show ${blank.length} empty field${blank.length > 1 ? "s" : ""}</button></div>
+      <dl class="fgrid" hidden>${tiles(blank)}</dl>` : ""}`;
+  if (!sec.collapse_if_empty) return `<section class="block"><div class="bhead"><h3>${esc(sec.name)}</h3>${headBadge}</div>${body}</section>`;
+  // A section can declare the values it uses to say "nothing here", so that a
+  // block filled entirely with placeholders such as no_relatives folds away
+  // instead of presenting an explanation nobody asked for.
+  const placeholders = new Set(sec.empty_values || []);
+  const noInfo = cols.every(c => isZeroOrEmpty(v[c.key]) || placeholders.has(String(v[c.key])));
+  return `<details class="block" ${noInfo ? "" : "open"}>
+    <summary class="bsum"><span class="chev" aria-hidden="true">▸</span>
+      <h3>${esc(sec.name)}${noInfo ? " - No information" : ""}</h3>${headBadge}</summary>${body}</details>`;
+}
+
+function evidenceBlock(v) {
+  const modules = MODULES.map(m => {
+    const concl = v[m.conclusion], text = v[m.reasoning];
+    const none = isEmpty(concl) && isEmpty(text);
+    const extras = m.extra.filter(x => COLSET.has(x.key) && !isEmpty(v[x.key]));
+    const status = none ? `<span class="badge b-none">No info</span>`
+                 : isEmpty(concl) ? `<span class="badge b-none">No conclusion</span>` : badge(concl);
+    return `<details class="module">
+      <summary><span class="chev" aria-hidden="true">▸</span>
+        <span class="mname">${m.category ? `<span class="cat">${esc(m.category)}</span>` : ""}${esc(m.name)}</span>${status}
+        ${extras.filter(x => x.label === "Event").map(x => `<span class="mextra">${esc(x.label)}: ${fmtText(v[x.key])}</span>`).join("")}
+      </summary>
+      <div class="mbody">
+        ${extras.filter(x => x.label !== "Event").map(x => `<p class="mextra">${esc(x.label)}: ${fmtText(v[x.key])}</p>`).join("")}
+        ${isEmpty(text) ? `<p class="muted small">No information for this variant.</p>` : `<div class="reasoning">${esc(text)}</div>`}
+      </div>
+    </details>`;
+  }).join("");
+  return `<section class="block">
+    <div class="bhead"><h3>LLM evidence reasoning</h3><span class="grow"></span><button class="linkbtn" id="toggleAll">Expand all</button></div>
+    <p class="bnote" style="padding-bottom:12px; border-bottom:1px solid var(--line-soft)">Conclusion and reasoning from each of RareCollab's language-model evidence agents.</p>
+    ${modules}
+  </section>`;
+}
+
+function renderVariant(i) {
+  const v = ROWS[i];
+  panel.innerHTML = `
+    <div class="vtitle"><span class="pill">Rank ${rankOf(i)}</span><h2>${esc(v.geneSymbol ?? "")}</h2>
+      <span class="vid" title="${esc(String(v.varId ?? "").length <= 500 ? v.varId : "")}">${esc(String(v.varId ?? "").slice(0, 200))}</span></div>
+    ${variantInfoBlock(v)}
+    ${L.sections.map(s => sectionBlock(s, v)).join("")}
+    ${evidenceBlock(v)}`;
+
+  panel.querySelectorAll("[data-open]").forEach(a => a.onclick = e => { e.preventDefault(); openVariant(Number(a.dataset.open)); });
+  panel.querySelectorAll("[data-empty]").forEach(b => b.onclick = () => {
+    const dl = b.parentElement.nextElementSibling; dl.hidden = !dl.hidden;
+    b.textContent = dl.hidden ? b.textContent.replace(/^Hide/, "Show") : b.textContent.replace(/^Show/, "Hide");
+  });
+  panel.querySelectorAll("[data-more]").forEach(b => b.onclick = () => {
+    const box = b.nextElementSibling; box.hidden = !box.hidden;
+    b.textContent = box.hidden ? "Show full" : "Hide full";
+  });
+  const toggleAll = document.getElementById("toggleAll");
+  const mods = [...panel.querySelectorAll("details.module")];
+  const syncLabel = () => { toggleAll.textContent = mods.every(d => d.open) ? "Collapse all" : "Expand all"; };
+  toggleAll.onclick = () => { const open = !mods.every(d => d.open); mods.forEach(d => { d.open = open; }); syncLabel(); };
+  mods.forEach(d => d.addEventListener("toggle", syncLabel));
+}
+
+// ---------- router ----------
+let lastView = null;
+function route() {
+  const p = new URLSearchParams(location.hash.replace(/^#/, ""));
+  const valid = x => Number.isInteger(x) && x >= 0 && x < ROWS.length;
+  state.open = [...new Set((p.get("open") || "").split(",").filter(Boolean).map(Number).filter(valid))];
+  const view = p.get("view");
+  state.view = view !== null && view !== "summary" && valid(Number(view)) ? Number(view) : "summary";
+  if (state.view !== "summary" && !state.open.includes(state.view)) state.open.push(state.view);
+  if (p.get("q") !== null) { S.filter = p.get("q"); S.page = 1; }   // from the index page's gene search
+
+  if (lastView === "summary" && state.view !== "summary") S.scrollY = window.scrollY;
+  tipBox.hidden = true;
+  renderTabs();
+  if (state.view === "summary") {
+    renderSummary();
+    if (lastView !== null && lastView !== "summary") window.scrollTo(0, S.scrollY);
+  } else {
+    renderVariant(state.view);
+    // Show the top of the variant: scroll so the tab bar sits right under the page header
+    const tabsTop = document.getElementById("tabs-anchor").offsetTop - 52;
+    if (window.scrollY > tabsTop) window.scrollTo(0, tabsTop);
+  }
+  lastView = state.view;
+}
+window.addEventListener("hashchange", route);
+route();
+</script>
+</body>
+</html>

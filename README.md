@@ -112,6 +112,8 @@ The samplesheet is a **CSV** with three required columns: `sampleID`, `vcf_path`
 | `vcf_path` | The absolute path to the sample's VCF file. |
 | `hpo_path` | The absolute path to the sample's HPO file. |
 
+Example: [`demo/demo_samplesheet.csv`](demo/demo_samplesheet.csv).
+
 </details>
 
 <details>
@@ -119,7 +121,23 @@ The samplesheet is a **CSV** with three required columns: `sampleID`, `vcf_path`
 
 Each HPO file is a plain-text (`.txt`) file containing a list of HPO terms, one per line, in the form `HP:XXXXXXX`.
 
+Example: [`demo/demo_sample.hpo.txt`](demo/demo_sample.hpo.txt).
+
 When `fulfill_empty_hpo=True`, if no HPO file exists at the specified `hpo_path`, a default HPO file will be created automatically at that location.
+
+</details>
+
+<details>
+<summary>Optional <code>sex</code> column</summary>
+
+Add a `sex` column with `male`, `female` or `unknown` per sample. It is carried
+through to the final report and shown on each patient's HTML page, and it is
+what lets Step 5 read X- and Y-chromosome variants.
+
+The column is optional: when it is absent the pipeline adds it and fills every
+row with `unknown`, so an existing samplesheet keeps working unchanged. A value
+that is not one of the three is reported and replaced with `unknown` rather
+than raising.
 
 </details>
 
@@ -136,6 +154,8 @@ RNA analysis is entirely optional — DNA-only analysis is fully supported. To i
 
 Both `strand` and `pairedEnd` are case-insensitive. An empty cell is treated as `auto`, and so is an absent column — the pipeline adds it for you. A value that is not recognised is replaced with `auto` and reported as a warning rather than raising, so a typo in an optional column does not stop a run partway through.
 
+Example: [`demo/demo_samplesheet_withRNABAM.csv`](demo/demo_samplesheet_withRNABAM.csv).
+
 The two columns are resolved differently when your entry and the file disagree. `pairedEnd` is measured from the BAM regardless of what you enter, because it is read directly from the alignment flags and takes no extra work — if your entry disagrees with the file, the BAM wins and the difference is reported. `strand` behaves the other way round: an explicit value is always respected, and detection is only used to flag a possible discrepancy.
 
 </details>
@@ -143,12 +163,13 @@ The two columns are resolved differently when your entry and the file disagree. 
 <details>
 <summary>Demo files in <code>demo/</code></summary>
 
-The repository ships four examples you can use as a reference for the expected format:
+The repository ships five examples you can use as a reference for the expected format:
 
-- a demo **HPO file**
-- a demo **samplesheet for DNA-only analysis**
-- a demo **samplesheet including RNA**
-- a demo **RNA background samplesheet**, for supplying additional RNA samples as controls when your own cohort is too small (see Section X.X)
+- a demo **HPO file** — [`demo/demo_sample.hpo.txt`](demo/demo_sample.hpo.txt)
+- a demo **samplesheet for DNA-only analysis** — [`demo/demo_samplesheet.csv`](demo/demo_samplesheet.csv)
+- a demo **samplesheet including RNA** — [`demo/demo_samplesheet_withRNABAM.csv`](demo/demo_samplesheet_withRNABAM.csv)
+- a demo **RNA background samplesheet**, for supplying additional RNA samples as controls when your own cohort is too small (see Section X.X) — [`demo/demo_backgroundRNASamples.csv`](demo/demo_backgroundRNASamples.csv)
+- a demo **trio sheet**, for supplying a proband's relatives (see Step 5) — [`demo/demo_TrioInfo_samplesheet.csv`](demo/demo_TrioInfo_samplesheet.csv)
 
 </details>
 
@@ -243,6 +264,8 @@ The background samplesheet requires `sampleID` and `rna_path`; `strand` and
 `pairedEnd` are optional and follow the same rules as in the main samplesheet.
 Rows whose BAM does not exist are dropped with a note rather than raising, and
 background sample IDs must not collide with those in the main samplesheet.
+
+Example: [`demo/demo_backgroundRNASamples.csv`](demo/demo_backgroundRNASamples.csv).
 
 The returned table is an ordinary DataFrame, so a background sample that turns
 out to be unusable can be removed before it reaches the models:
@@ -763,7 +786,137 @@ samplesheet = RareCollab.RNAAgent.RunAgent(
 
 ---
 
-## Step 5. Integrate the Results
+## Step 5. Annotate Inheritance from Relatives (Optional)
+
+Relatives are optional — a singleton analysis is fully supported, and every
+step before this one is unchanged by their presence. When you do have them,
+this step reads each candidate variant out of the relatives' own files and
+records who carries it, so the final report can say whether a variant is
+**de novo**, inherited, or carried by both parents.
+
+Nothing here changes a ranking. The annotation is attached to the variants the
+pipeline already chose, and no candidate is promoted or filtered because of it:
+the inheritance model that would justify such a move is a judgement about the
+gene, not about the genotypes, and is left to you.
+
+### 5.1 Load the trio sheet
+
+Relatives are supplied in a **separate CSV**, not in the main samplesheet, so a
+cohort where only some probands have relatives needs no empty columns and no
+re-run of anything upstream:
+
+```python
+# Load the relatives and check them against the samplesheet
+trio_sheet = RareCollab.Setup.LoadTrioSheet(
+    csv_path='/path/TrioInfo_samplesheet.csv',
+    samplesheet=samplesheet,
+)
+```
+<details>
+<summary>Column requirements</summary>
+
+| Column | Description |
+| --- | --- |
+| `probandID` | The proband this person is related to. Must match a `sampleID` in the samplesheet. |
+| `relation` | `father`, `mother`, or `sibling`. |
+| `sampleID` | A unique identifier for the relative. |
+| `vcf_path` | The absolute path to the relative's **gVCF**, with its `.tbi` index beside it. |
+| `sex` | `male`, `female`, or `unknown`. |
+| `affected` | `unaffected`, `affected`, or `unknown`. |
+
+Example: [`demo/demo_TrioInfo_samplesheet.csv`](demo/demo_TrioInfo_samplesheet.csv).
+
+A proband may have any subset of these — one parent, both, parents and
+siblings, or no entry at all. Probands absent from the sheet are annotated as
+having no relatives rather than skipped, so every sample still carries the same
+columns into the report.
+
+</details>
+
+<details>
+<summary>Why a gVCF, and why the index matters</summary>
+
+A plain VCF only records positions where the caller found a variant. A parent
+whose file lacks the proband's variant may not carry it — or may simply never
+have been sequenced deeply enough there to say. Those two readings point in
+opposite directions, and a plain VCF cannot tell them apart.
+
+A gVCF records the reference blocks as well, so the absence of a variant comes
+with the depth behind it. RareCollab uses that depth: a position inside a
+reference block with sufficient coverage is a genuine non-carrier, while a
+position with no coverage is reported as uncalled and explained, not silently
+counted as a non-carrier.
+
+The `.tbi` index is looked for beside the gVCF. With it, each proband's
+candidates are fetched by position in seconds; without it the file has to be
+read from the start, which is the difference between a second and an hour on a
+whole-genome gVCF.
+
+</details>
+
+<details>
+<summary>Affected relatives</summary>
+
+A parent may be affected, and saying so changes what their genotype means: an
+affected parent carrying the variant supports a dominant reading rather than
+weakening it, while an unaffected carrier parent argues against one.
+
+RareCollab records `affected` alongside each genotype and leaves the inference
+to you. `unknown` is a real answer and the safe default — it is better than a
+guess, because a wrong `unaffected` on a mildly affected parent is the kind of
+error that quietly rules out the right gene.
+
+</details>
+
+### 5.2 Annotate the candidates
+
+```python
+# Scan the relatives' gVCFs at each candidate position
+samplesheet = RareCollab.Trio.AnnotateRelatives(
+    samplesheet=samplesheet,
+    trio_sheet=trio_sheet,
+    work_dir=work_dir,
+    ref_ver=ref_ver,
+    min_dp=10,
+    overwrite=False,
+)
+```
+
+<details>
+<summary><code>min_dp</code></summary>
+
+`min_dp` is the depth at which a reference call is taken as real evidence of
+non-carriage. Below it, the position is reported as uncalled with the reason
+attached, rather than being counted as a non-carrier.
+
+</details>
+
+<details>
+<summary>What the annotation can and cannot resolve</summary>
+
+The guiding rule is that an annotation is either correct or explicitly
+uncertain — never a confident guess. Where the evidence does not settle the
+question, the variant is labelled with what is actually known and the reason is
+recorded in `trio_note`.
+
+Three cases come up often:
+
+- **One parent only.** With just a mother sequenced, a variant she does not
+  carry is `de_novo_or_paternal` — the father was never looked at. Calling that
+  one de novo would be wrong half the time.
+- **Uncovered positions.** A reference block can carry `MIN_DP=0`: the caller
+  emitted a block over a region it never covered. Such a position is reported
+  as uncalled, not as a non-carrier.
+- **Repeat tracts.** A parent can carry the same insertion or deletion written
+  at a different length — a contraction of the same repeat by a different
+  number of copies. The two alleles are not equal, so a strict comparison calls
+  the variant de novo. RareCollab flags the overlap instead and notes it.
+
+</details>
+
+---
+
+## Step 6. Integrate the Results
 
 The final step merges the outputs from all the diagnostic agents into a single integrated result and writes it to `output_path`:
 
@@ -779,6 +932,79 @@ samplesheet = RareCollab.Integration.Review(
 ```
 
 After this step completes, your final integrated results are available at `output_path`.
+
+## Step 7. Generate HTML Reports (Optional)
+
+The CSVs from the previous step are the complete record, but they are not
+something to read. This step renders each one as a browsable page and builds an
+index over the whole cohort:
+
+```python
+# One HTML page per report CSV
+samplesheet = RareCollab.Integration.GenerateReports(
+    samplesheet=samplesheet,
+    report_path=report_path,
+    work_dir=work_dir,
+    overwrite=False,
+)
+
+# One index over every report in that folder
+RareCollab.Integration.GenerateReportIndex(report_path)
+```
+
+Open `<report_path>/index.html` to start. Each page carries its own data — the
+CSV travels inside the HTML as JSON — so the folder can be zipped and sent to a
+collaborator who opens it offline, with no server and no access to this machine.
+
+### Two functions, on purpose
+
+`GenerateReportIndex` takes nothing but a folder. Every page written by
+`GenerateReports` carries a short summary in its own `<head>`, and the index is
+built by reading only that — not the CSVs, and not the samplesheet.
+
+This is what makes a split cohort work. If you scatter your samples across
+instances and run them independently, each instance produces its own pages;
+copy them all into one folder afterwards and run `GenerateReportIndex` on it to
+get a single index over the lot. Pages rendered on different machines, at
+different times, index exactly like pages rendered in one run. `.html` files
+from anywhere else are ignored and reported.
+
+<details>
+<summary>What is on the pages</summary>
+
+Each sample's page opens on its candidate list in RareCollab's final order,
+with every agent's conclusion as a badge. Selecting a row opens that variant in
+its own tab: the variant and gene details, the family block when relatives were
+supplied, the RNA evidence, and each agent's full reasoning.
+
+The patient's sex and input HPO terms are shown at the top, and the transmission
+label appears under the gene in the candidate list and on the Family block's
+own heading once a variant is open. A patient with no relatives gets the same
+page with the family block folded away.
+
+The index lists every sample with its sex, HPO count, top candidate and that
+candidate's conclusions. Searching by gene shows where that gene ranks among
+each sample's candidates, which is the quickest way to ask "did anyone else in
+the cohort hit this gene?"
+
+</details>
+
+<details>
+<summary>Naming, re-runs, and <code>analysis_name</code></summary>
+
+Reports go in one flat folder, because the index links to them by filename.
+A patient measured against two RNA background cohorts gets one page per
+analysis — `<sampleID>__<analysis_name>.html` — rather than one overwriting the
+other.
+
+An existing page is left alone unless `overwrite=True`, so re-running after
+adding a few samples renders only the new ones. A row whose report CSV is
+missing is skipped and named, and its `report_html_path` is left empty rather
+than pointing at a file that is not there.
+
+</details>
+
+---
 
 ## Output Format
 
@@ -898,6 +1124,72 @@ All `ref_*` / `alt_*` columns are RNA-derived; 0 when the RNA module was not run
 | `find_compound_het` | Whether the variant is part of a compound het. |
 | `partner` | The paired variant, if this is a compound het. |
 | `compound_het_group_id` | Group ID for the compound-het group, if applicable. |
+
+#### Family / Relatives
+
+Present in every output. When no relatives were supplied for a sample, these
+columns carry a placeholder saying so rather than being left blank, so the
+column set does not change between a trio and a singleton.
+
+| Column | Description |
+|---|---|
+| `trio_origin` | Where the allele came from, as far as the relatives supplied can say. Vocabulary below. |
+| `mother_state` / `father_state` | That parent at this position: `het`, `hom` or `hemi` (carries it), `ref` (called, does not carry), `other` (carries a different allele here), `nc` (not called — no coverage, or below `min_dp`). |
+| `mother_GT` / `father_GT` | The parent's genotype, recoded against this variant: `0` = reference, `1` = this allele, `x` = some other allele. |
+| `mother_DP` / `father_DP` | Read depth at this position in that parent. |
+| `mother_AD` / `father_AD` | Reference,alternate read counts in that parent. |
+| `mother_affected` / `father_affected` | `affected`, `unaffected` or `unknown`, as given in the trio sheet. |
+| `sibling_sharing` | One entry per sibling supplied — the sibling's ID, whether they carry the allele, and their affected status — the three parts separated by vertical bars, the entries by `;`. |
+| `trio_note` | Why this reading may be weaker than it looks, joined by `;`. Empty when nothing qualifies it. |
+
+For example, a variant one sibling shares and the other does not:
+
+```
+sibling_sharing   SIB_A|carries|affected;SIB_B|not_carried|unaffected
+trio_note         mother_ref_block;low_complexity_indel
+```
+
+##### `trio_origin`
+
+A parent counts as a **carrier** when their genotype here is `het`, `hom` or
+`hemi`, and as a **cleared** non-carrier when it is `ref` or `other` — called,
+with enough depth, and without this allele. A parent who is neither is unknown
+at this position, and the label says so rather than assuming.
+
+| Value | Meaning |
+|---|---|
+| `de_novo` | Both parents cleared. Neither carries it. |
+| `maternal` / `paternal` | That parent carries it and the other is cleared. |
+| `both_parents_carry` | Both parents carry the allele. |
+| `de_novo_or_maternal` / `de_novo_or_paternal` | Neither parent carries it, but only one of them was callable. The **named** parent is the one still untested, so de novo and inherited from them remain equally open — which is exactly what sequencing that parent would settle. |
+| `maternal_father_unknown` / `paternal_mother_unknown` | The named parent carries it, but the other was not callable here, so a second carrier parent cannot be ruled out. |
+| `hom_one_parent_not_carrier` | The proband is homozygous but a parent is cleared. A homozygous child needs an allele from each parent, so this is a contradiction rather than a narrowing: uniparental disomy, a deletion opposite the variant, or a miscall. Genotypes alone cannot say which. |
+| `unresolved` | Relatives were supplied, but their genotypes here do not settle the question. `trio_note` says why. |
+| `proband_uncalled` | The proband has no usable genotype at this position, so there is nothing to trace. |
+| `not_applicable` | A Y-chromosome variant in a female proband. |
+| `no_relatives` | No relatives were supplied for this proband. |
+| `not_annotated` | Step 5 was not run for this sample. |
+
+A homozygous proband takes the same vocabulary with a `hom_` prefix, so the
+two readings that survive the check above are `hom_maternal_father_unknown`
+and `hom_paternal_mother_unknown` — the other parent was never callable, which
+is the only way a homozygous call stays consistent with one known carrier.
+
+<details>
+<summary>Sex chromosomes</summary>
+
+Outside the pseudoautosomal regions, a male proband has one copy of X and one
+of Y, so only one parent can be the source and the other is not consulted:
+
+- **X in a male proband** — read from the mother alone. She carries it:
+  `maternal`. She is cleared: `de_novo`. Otherwise `unresolved`.
+- **Y in a male proband** — read from the father alone, the same way.
+- **Y in a female proband** — `not_applicable`.
+- **X or Y in a proband whose sex is unknown** — `unresolved`. Which parent to
+  read depends on the proband's sex, so without it there is no reading to give.
+  Supplying `sex` in the samplesheet is what resolves these.
+
+</details>
 
 #### LLM Agent Judgments
 

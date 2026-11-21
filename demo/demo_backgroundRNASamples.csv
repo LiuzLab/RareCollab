@@ -1,4 +1,4 @@
-sampleID,rna_path,strand,pairedEnd
+sampleID,sex,rna_path,strand,pairedEnd
 sample_101,/path/.../sample_101.bam,auto,auto
 sample_102,/path/.../sample_102.bam,forward,auto
 sample_103,/path/.../sample_103.bam,unstranded,yes

@@ -12,6 +12,7 @@ from collections import defaultdict
 from itertools import combinations
 from ._lib._analysis import DEFAULT_ANALYSIS, analysis_subdir, row_analysis
 from ._lib import _evidence_labels as EL
+from ._lib import _report_worker as _rpt
 
 # ============================================================
 # Helpers — unchanged from previous version (load LLM JSONs)
@@ -131,6 +132,64 @@ def _clinvar_varids(row):
         return set(pd.read_feather(path, columns=["varId"])["varId"])
     except Exception:
         return None
+
+def _merge_trio_annotation(data, trio_annotation_path):
+    """
+    Attach what the proband's relatives carried.
+
+    Merged on varId alone: who transmitted a variant is a property of the
+    variant in this family, not of the gene row it happens to sit on, so one
+    record broadcasts to every gene it was annotated against.
+
+    The columns exist whether or not relatives were supplied, so no report
+    has to be read with the question "is this blank because nobody looked, or
+    because there was nothing to find".
+    """
+    cols = ["trio_origin", "trio_note", "sibling_sharing",
+            "mother_GT", "mother_state", "mother_DP", "mother_AD",
+            "mother_affected",
+            "father_GT", "father_state", "father_DP", "father_AD",
+            "father_affected"]
+
+    ann = None
+    if trio_annotation_path and Path(trio_annotation_path).exists():
+        ann = pd.read_feather(trio_annotation_path)
+
+    if ann is None or ann.empty:
+        # Label columns say why they are empty. GT, DP and AD stay blank:
+        # they are data fields, and prose in a depth column breaks whoever
+        # parses the file rather than informing them. An empty DP already
+        # means "no depth here" on the normal path, so filling it with text
+        # only when relatives are absent would be the inconsistent choice.
+        defaults = {
+            "trio_origin": "no_relatives",
+            "trio_note": "no_trio_sheet_supplied_for_this_proband",
+            "sibling_sharing": "no_relatives_supplied",
+            "mother_state": "not_provided", "mother_affected": "not_provided",
+            "father_state": "not_provided", "father_affected": "not_provided",
+        }
+        for c in cols:
+            data[c] = defaults.get(c, "")
+        return data
+
+    keep = ["varId"] + [c for c in cols if c in ann.columns]
+    data = data.merge(ann[keep].drop_duplicates("varId"), on="varId", how="left")
+    for c in cols:
+        if c not in data.columns:
+            data[c] = ""
+    # A candidate with no annotation row should not occur - the annotation is
+    # built from this same candidate table - so it gets a name of its own
+    # rather than being folded into "no relatives were given".
+    label_defaults = {
+        "trio_origin": "not_annotated",
+        "trio_note": "variant_absent_from_trio_annotation",
+        "sibling_sharing": "",
+        "mother_state": "not_provided", "mother_affected": "not_provided",
+        "father_state": "not_provided", "father_affected": "not_provided",
+    }
+    for c in cols:
+        data[c] = data[c].fillna(label_defaults.get(c, ""))
+    return data
 
 def _fill_missing_labels(data, sample_has_rna, clinvar_varids,
                          lit_annotated=None, lit_with_abstracts=None):
@@ -870,7 +929,8 @@ def _prompt_paths(prompt_dir, keys):
 def _review_one_sample(sample_id, candidates_path, work_dir, fa,
                        database_res, database_prompt_dir, output_dir,
                        analysis_name, sample_has_rna=False,
-                       clinvar_varids=None, overwrite=False):
+                       clinvar_varids=None, trio_annotation_path=None,
+                       overwrite=False):
     """
     Review one sample's variants: load all agent outputs, classify Tier,
     detect compound het, run pairwise comparison, write final CSV.
@@ -981,7 +1041,7 @@ def _review_one_sample(sample_id, candidates_path, work_dir, fa,
     data = data.merge(Insilico_res, on='varId', how='left')
     data = data.merge(RNA_gene_res, on='geneSymbol', how='left')
     data = data.merge(RNA_var_res, on=['varId', 'geneSymbol'], how='left')
-
+    data = _merge_trio_annotation(data, trio_annotation_path)
     # Before the fillna below, while a missing answer is still NaN. After it,
     # every cause of a blank looks the same.
     lit_annotated, lit_with_abstracts = _literature_scope(work_dir)
@@ -1245,6 +1305,7 @@ def Review(samplesheet, work_dir, fasta_references, output_path, overwrite=False
                 analysis_name=row_analysis(row),
                 sample_has_rna=_has_rna_path(row),
                 clinvar_varids=_clinvar_varids(row),
+                trio_annotation_path=getattr(row, "trio_annotation_path", None),
                 overwrite=overwrite,
             )
             ok += 1
@@ -1267,6 +1328,10 @@ def Review(samplesheet, work_dir, fasta_references, output_path, overwrite=False
 
     manifest = pd.DataFrame({
         "patient_id": samplesheet["sampleID"].astype(str).to_numpy(),
+        # LoadSamplesheet guarantees this column, but a caller who assembled
+        # the samplesheet by hand may not have it.
+        "sex": (samplesheet["sex"].astype(str).to_numpy()
+                if "sex" in samplesheet.columns else "unknown"),
         # Blank rather than the default name: a user who never split their
         # cohort should see an empty column, not a word they never chose.
         # row_analysis reads a blank cell back as the default, so a manifest
@@ -1303,3 +1368,126 @@ def Review(samplesheet, work_dir, fasta_references, output_path, overwrite=False
 
     print("--Review DONE--\n")
     return samplesheet
+
+
+
+
+def GenerateReports(samplesheet, report_path, work_dir, overwrite=False,
+                    index_href="index.html"):
+    """
+    Render one HTML report per row of the samplesheet.
+
+    Each page is self-contained: the CSV travels inside it as JSON, so the
+    folder can be zipped and opened by someone with no access to this
+    machine. Reports go in one flat folder because the index links to them
+    by filename, and a patient measured against two background cohorts gets
+    one report per analysis rather than one overwriting the other.
+
+    Args:
+        samplesheet: the samplesheet after Integration.Review, which is what
+            carries integration_report_path.
+        report_path: the folder to write into. The index belongs here too.
+        work_dir:    where the pipeline ran, for the patient's HPO terms.
+        index_href:  relative link back to the index, or None for no link.
+
+    Returns:
+        The samplesheet with a report_html_path column.
+    """
+    samplesheet = samplesheet.copy()
+    report_path = Path(report_path)
+    report_path.mkdir(parents=True, exist_ok=True)
+    hpo_terms = load_patient_hpo_terms(work_dir)
+
+    paths, done, skipped = {}, 0, []
+    for row in tqdm(list(samplesheet.itertuples(index=False)),
+                    desc="GENERATE REPORTS", unit="report"):
+        csv_path = Path(getattr(row, "integration_report_path", "") or "")
+        sid = str(row.sampleID)
+        analysis = row_analysis(row)
+        analysis = "" if analysis == DEFAULT_ANALYSIS else analysis
+        # Distinct names per analysis: the folder is flat, so two analyses of
+        # one patient would otherwise write over each other silently.
+        stem = sid if not analysis else f"{sid}__{analysis}"
+        html_path = report_path / f"{stem}.html"
+
+        if not csv_path.is_file():
+            # No path recorded: the column has to mean "this file is there".
+            skipped.append(f"{stem} (no report CSV at {csv_path})")
+            continue
+        paths[(sid, analysis)] = str(html_path)
+        if html_path.exists() and not overwrite:
+            done += 1
+            continue
+
+        _rpt.render_report(
+            csv_path=csv_path,
+            html_path=html_path,
+            sample_id=sid,
+            patient={"sex": str(getattr(row, "sex", "unknown") or "unknown"),
+                     "hpo_terms": _rpt.hpo_pairs(hpo_terms.get(sid, ""))},
+            analysis_name=analysis,
+            index_href=index_href,
+        )
+        done += 1
+
+    samplesheet["report_html_path"] = [
+        paths.get((str(r.sampleID),
+                   "" if row_analysis(r) == DEFAULT_ANALYSIS else row_analysis(r)), "")
+        for r in samplesheet.itertuples(index=False)]
+
+    print(f"{done} report(s) in {report_path}")
+    for s in skipped:
+        print(f"  skipped: {s}")
+    print("--Generate Reports DONE--")
+    return samplesheet
+
+
+def GenerateReportIndex(report_path, title="RareCollab reports",
+                        index_name="index.html"):
+    """
+    Build the index over every report already sitting in a folder.
+
+    Takes nothing but the folder. The summary each report carries in its own
+    head is all this needs, so reports rendered on different machines, at
+    different times, index exactly like reports rendered in one run - which
+    is the point: a cohort split across instances is gathered by copying
+    files, not by keeping a process alive.
+
+    Args:
+        report_path: the folder of .html reports. The index is written here.
+        title:       heading for the index page.
+        index_name:  the index's own filename, skipped when scanning.
+    """
+    report_path = Path(report_path)
+    if not report_path.is_dir():
+        raise NotADirectoryError(f"Report folder not found: {report_path}")
+
+    summaries, unreadable = [], []
+    for page in sorted(report_path.glob("*.html")):
+        if page.name == index_name:
+            continue
+        s = _rpt.read_summary(page)
+        if s is None:
+            unreadable.append(page.name)
+            continue
+        # The filename is what the index links to, and a report may have been
+        # renamed since it was written.
+        s["file"] = page.name
+        summaries.append(s)
+
+    if not summaries:
+        raise ValueError(
+            f"No RareCollab reports found in {report_path}. Pages written by "
+            f"GenerateReports carry a summary in their head; .html files from "
+            f"anywhere else are ignored.")
+
+    summaries.sort(key=lambda s: (str(s.get("sample_id", "")),
+                                  str(s.get("analysis_name", ""))))
+    out = report_path / index_name
+    _rpt.render_index(summaries, out, title=title)
+
+    print(f"Index with {len(summaries)} report(s) -> {out}")
+    for name in unreadable:
+        print(f"  ignored (no RareCollab summary): {name}")
+    print("--Generate Report Index DONE--")
+    return out

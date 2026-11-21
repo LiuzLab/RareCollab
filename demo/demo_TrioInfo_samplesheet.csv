@@ -1,0 +1,6 @@
+probandID,relation,sampleID,vcf_path,sex,affected
+sample_1,mother,sample_1_mother,/path/.../sample_1_mother.g.vcf.gz,female,unaffected
+sample_1,father,sample_1_father,/path/.../sample_1_father.g.vcf.gz,male,unknown
+sample_2,mother,sample_2_mother,/path/.../sample_2_mother.g.vcf.gz,female,unaffected
+sample_2,father,sample_2_father,/path/.../sample_2_father.g.vcf.gz,male,unaffected
+sample_2,sibling,sample_2_sibling,/path/.../sample_2_sibling.g.vcf.gz,unknown,affected
