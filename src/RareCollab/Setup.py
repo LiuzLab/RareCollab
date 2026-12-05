@@ -265,11 +265,11 @@ def ResolveReferenceInputs(ref_dir, ref_ver):
         ),
 
         rarecollab=RareCollabReferences(
-            gencode_annot=ref_dir / "rarecollab" / "gencode_annot.feather",
-            gene_ranges=ref_dir / "rarecollab" / "gene_ranges.tsv",
+            gencode_annot=ref_dir / "rarecollab" / f"gencode_annot_{ref_ver}.feather",
+            gene_ranges=ref_dir / "rarecollab" / f"gene_ranges_{ref_ver}.tsv",
             mane_transcript=ref_dir / "rarecollab" / "mane_transcript.feather",
             moe_model=ref_dir / "rarecollab" / "MoE_finalized.pt",
-            clinvar_feather=ref_dir / "rarecollab" / "ClinVarVCF.feather", 
+            clinvar_feather=ref_dir / "rarecollab" / f"ClinVarVCF_{ref_ver}.feather",
             omim_disease=ref_dir / "rarecollab" / "OMIM_Disease_Description.tsv",
             hpo_lib=ref_dir / "rarecollab" / "hp.obo",
             hpo_genes=ref_dir / "rarecollab" / "HPO_genes_to_phenotype.txt",
